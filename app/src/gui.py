@@ -111,6 +111,60 @@ def _short_iso(iso_str: str | None) -> str:
     return iso_str.replace("T", " ")[:16]
 
 
+class FastScrollableFrame(ctk.CTkScrollableFrame):
+    """CTkScrollableFrame with native-speed DPI-aware Windows mousewheel & touchpad scrolling."""
+
+    def __init__(self, master, *, pixels_per_notch: float = 120.0, **kwargs) -> None:
+        self._alive = True
+        self._pixels_per_notch = pixels_per_notch
+        super().__init__(master, **kwargs)
+
+    def destroy(self) -> None:
+        self._alive = False
+        super().destroy()
+
+    def refresh_scrollregion(self) -> None:
+        """Recalculate canvas scrollregion after pooled cards are packed/hidden."""
+        if not self._alive:
+            return
+        try:
+            self.update_idletasks()
+            bbox = self._parent_canvas.bbox("all")
+            if bbox:
+                self._parent_canvas.configure(scrollregion=bbox)
+        except (tk.TclError, RuntimeError):
+            pass
+
+    def _mouse_wheel_all(self, event) -> None:
+        if not self._alive or isinstance(event.widget, str):
+            return
+        try:
+            if not self.winfo_exists() or not self.winfo_ismapped():
+                return
+            if not self._check_if_valid_scroll(event.widget):
+                return
+        except (tk.TclError, AttributeError):
+            return
+
+        if os.name == "nt":
+            delta = getattr(event, "delta", 0)
+            if not delta:
+                return
+            scale = self._get_widget_scaling()
+            raw_px = -(delta / 120.0) * self._pixels_per_notch * scale
+            units = int(round(raw_px))
+            if units == 0:
+                units = -1 if delta > 0 else 1
+            if self._shift_pressed:
+                if self._parent_canvas.xview() != (0.0, 1.0):
+                    self._parent_canvas.xview("scroll", units, "units")
+            else:
+                if self._parent_canvas.yview() != (0.0, 1.0):
+                    self._parent_canvas.yview("scroll", units, "units")
+        else:
+            super()._mouse_wheel_all(event)
+
+
 @dataclass
 class _GameCardSlot:
     """Reusable widget slot in `My Games` avoiding widget destroy/create overhead on page flips."""
@@ -225,7 +279,7 @@ class GameEditorDialog(ctk.CTkToplevel):
             command=self._add_folder,
         ).pack(side="right")
 
-        self.paths_frame = ctk.CTkScrollableFrame(
+        self.paths_frame = FastScrollableFrame(
             container,
             height=135,
             fg_color=COLOR_CARD,
@@ -1268,7 +1322,7 @@ class SaveGuardApp(ctk.CTk):
             command=lambda: self._bulk_set_enabled_selected_games(True),
         ).pack(side="right", padx=3)
 
-        self.games_list_frame = ctk.CTkScrollableFrame(view, fg_color="transparent")
+        self.games_list_frame = FastScrollableFrame(view, fg_color="transparent")
         self.games_list_frame.grid(row=5, column=0, sticky="nsew", padx=20, pady=(0, 18))
         self.games_list_frame.grid_columnconfigure(0, weight=1)
 
@@ -1699,6 +1753,7 @@ class SaveGuardApp(ctk.CTk):
                 self._game_card_slots[idx].game = None
                 self._game_card_slots[idx].frame.pack_forget()
         self._games_packed_count = need_k
+        self.after_idle(self.games_list_frame.refresh_scrollregion)
 
         if not keep_scroll:
             self._scroll_to_top(self.games_list_frame)
@@ -2104,7 +2159,7 @@ class SaveGuardApp(ctk.CTk):
         )
         self.ignore_selected_btn.pack(side="right")
 
-        self.scan_results_frame = ctk.CTkScrollableFrame(view, fg_color="transparent")
+        self.scan_results_frame = FastScrollableFrame(view, fg_color="transparent")
         self.scan_results_frame.grid(row=3, column=0, sticky="nsew", padx=20, pady=(0, 6))
         self.scan_results_frame.grid_columnconfigure(0, weight=1)
 
@@ -2520,6 +2575,7 @@ class SaveGuardApp(ctk.CTk):
                 self._scan_card_slots[idx].cand = None
                 self._scan_card_slots[idx].frame.pack_forget()
         self._scan_packed_count = need_k
+        self.after_idle(self.scan_results_frame.refresh_scrollregion)
 
         if not keep_scroll:
             self._scroll_to_top(self.scan_results_frame)
@@ -2710,7 +2766,7 @@ class SaveGuardApp(ctk.CTk):
         )
         self.history_status_label.pack(side="right", padx=14, pady=12)
 
-        self.history_list_frame = ctk.CTkScrollableFrame(view, fg_color="transparent")
+        self.history_list_frame = FastScrollableFrame(view, fg_color="transparent")
         self.history_list_frame.grid(row=2, column=0, sticky="nsew", padx=20, pady=(0, 18))
         self.history_list_frame.grid_columnconfigure(0, weight=1)
         return view
@@ -2951,7 +3007,7 @@ class SaveGuardApp(ctk.CTk):
             text_color=COLOR_TEXT,
         ).grid(row=0, column=0, sticky="w", padx=24, pady=(20, 10))
 
-        scroll = ctk.CTkScrollableFrame(view, fg_color="transparent")
+        scroll = FastScrollableFrame(view, fg_color="transparent")
         scroll.grid(row=1, column=0, sticky="nsew", padx=20, pady=(0, 16))
         scroll.grid_columnconfigure(0, weight=1)
 
