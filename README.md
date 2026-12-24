@@ -1,29 +1,35 @@
-# SaveGuard — Oyun Save Dosyaları Otomatik Yedekleyici
+# SaveGuard — Automatic Game Save Backup Manager (Windows)
 
-SaveGuard, bilgisayarındaki oyun save klasörlerini **asla taşımadan yalnızca kopyalayarak** hem `C:` hem `D:` disklerine (isteğe bağlı ek hedeflere) otomatik olarak yedekleyen modern Windows masaüstü uygulamasıdır.
+SaveGuard is a lightweight Windows desktop app that automatically backs up your PC game save folders to multiple drives (e.g., both `C:` and `D:`) — **copy-only**, keeping the last **5 versions** per game, with silent startup backups via Windows Task Scheduler.
 
-## Özellikler
+> **Languages:** **English** (default) and **Turkish (Türkçe)** — switchable live inside the app without restarting.
 
-- **Çift Disk Yedekleme (`C:` ve `D:`):** Varsayılan olarak `C:\OyunSaveYedekleri` ve `D:\OyunSaveYedekleri` klasörlerine eşzamanlı yedek alır (hedefler ayarlardan değiştirilebilir).
-- **Kopyalama Odaklı ve Atomik Güvenlik:** Orijinal save dosyalarına kesinlikle dokunmaz. Kopyalama önce `.staging_*` klasörüne yapılır, tamamlanınca tarih damgalı sürüm adına çevrilir.
-- **Akıllı Değişiklik Algılama (SHA-256):** Dosya içeriklerinde gerçek bir değişiklik yoksa yeni yedek oluşturmaz; eski sürümler aynı dosyanın kopyalarıyla ezilmez. Hedef disklerden biri daha önce erişilemezse, tekrar bağlandığında eksik yedeği otomatik tamamlar.
-- **Sürüm Saklama (Son 5 Sürüm):** Her oyun için en güncel kopya + **4 eski sürüm** (toplam 5 sürüm, ayarlardan değiştirilebilir) tutulur. En eski sürüm yalnızca yeni yedek eksiksiz tamamlandıktan sonra silinir.
-- **Hibrit Oyun Save Keşfi & Oyun Hariç Tutma:**
-  - Bilinen popüler PC oyunları kataloğu, `Documents\My Games`, `Saved Games` ve yayıncı klasörleri
-  - Unreal Engine kod adı çözümleme (`SB` → *Stellar Blade*, `b1` → *Black Myth: Wukong*, `Pal` → *Palworld* vb.) ve Unity (`AppData\LocalLow`) algılama
-  - Steam `userdata` tarama ve yüklü oyun adlarını `appmanifest_*.acf` dosyalarından çözümleme
-  - Sunucu taraflı/online oyunlar (*Apex Legends, Fortnite, CS2* vb.) için `☁ Sunucu / Online` etiketi, hızlı seçim (*Hepsini Seç / Online Hariç Seç / Sadece Online Seç*) ve kalıcı **Yoksay** listesi
-- **PC Açıldıktan 5 Dakika Sonra Sessiz Otomatik Çalışma:** Windows Görev Zamanlayıcı (*Task Scheduler*) üzerinden yönetici izni gerektirmeden düşük öncelikle (`Priority=7`) penceresiz çalışır ve değişiklik olduğunda Windows bildirimi gösterir.
-- **Güvenli Geri Yükleme (Restore):** Üstüne yaz veya temiz (birebir) geri yükleme seçenekleri sunar; öncesinde mevcut save klasörünün `_pre_restore_*` güvenlik kopyasını alır.
-- **Ek Korumalar:** Süreçler arası kilit (`backup.lock`), iç içe kaynak/hedef engelleme, düşük disk alanı koruması (`500 MB`), kilitli dosyada yeniden deneme ve Windows 260+ karakter uzun yol desteği.
+---
 
-## Klasör Yapısı Örneği
+## Features
+
+- **Dual-Drive Copy-Only Backups (`C:` & `D:`):** Copies saves to `C:\GameSaveBackups` and `D:\GameSaveBackups` by default (fully configurable, supports extra drives). Source save files are **never moved or modified**.
+- **Atomic Staging & 5-Version Retention:** Copies into a temporary `.staging_*` folder, commits atomically once complete, and keeps **5 versions** (1 latest + 4 older backups, configurable). Older versions are pruned only after the new copy succeeds.
+- **Smart SHA-256 Change Detection:** Skips unchanged saves so older backups are never overwritten by identical duplicates. Tracks hashes per target drive — if a drive was disconnected earlier, it catches up automatically when reconnected.
+- **Hybrid Game Save Scanner:**
+  - Built-in catalog of popular PC games, `Documents\My Games`, `Saved Games`, and publisher folders
+  - Unreal Engine codename resolver (`SB` → *Stellar Blade*, `b1` → *Black Myth: Wukong*, `Pal` → *Palworld*, etc.) and Unity (`AppData\LocalLow`) heuristics
+  - Steam `userdata` scanner resolving real titles from local `appmanifest_*.acf` files
+  - Online/server-side game hints (*Apex Legends, Fortnite, CS2*, etc.), quick-select controls (*Select All / Select Offline Only / Select Online Only*), and a permanent **Ignore** list
+  - Manual folder or single-file addition for any game
+- **Silent Startup Auto-Backup (5 min after logon):** Uses Windows Task Scheduler (`LeastPrivilege`, `Priority=7`, no console window) + native Windows Toast notifications. Zero background RAM usage when idle.
+- **One-Click Safe Restore:** Choose between **Overwrite** or **Clean Restore (Exact)** — automatically saves a `_pre_restore_*` safety snapshot of your current save files first.
+- **Safety Guards:** Cross-process file lock (`backup.lock`), nested source/target prevention, low disk space protection (`500 MB` default margin), locked-file retry, and Windows `>260 char` long-path support.
+
+---
+
+## Backup Folder Layout
 
 ```text
-D:\OyunSaveYedekleri\
+D:\GameSaveBackups\
 └── Elden Ring\
     ├── 2026-12-24_10-30-00\
-    │   ├── EldenRing\          ← Asıl save klasörünün birebir kopyası
+    │   ├── EldenRing\          ← Exact copy of the original save folder
     │   └── _backup_meta.json
     ├── 2026-12-22_21-15-00\
     ├── 2026-12-20_18-05-00\
@@ -31,25 +37,34 @@ D:\OyunSaveYedekleri\
     └── 2026-12-15_22-40-00\
 ```
 
-## Yeni Bir Bilgisayarda Kurulum (Tek Tık)
+---
 
-### Yöntem 1: Otomatik Kurulum (Önerilen)
-Projeyi GitHub'dan indirip (ZIP veya `git clone`) klasördeki **`Kurulum.bat`** (veya doğrudan **`SaveGuard.bat`**) dosyasına çift tıklamanız yeterlidir:
-1. Bilgisayarda **Python 3.10+** yoksa Windows `winget` ile Python 3.12'yi otomatik kurar.
-2. `.venv` sanal ortamını oluşturur ve gerekli tek harici paket olan `customtkinter`'ı kurar.
-3. İsterseniz masaüstüne **SaveGuard** kısayolu ekler ve uygulamayı açar.
+## Quick Setup on Any Windows PC
 
-### Yöntem 2: Python Gerektirmeyen Tek `.EXE`
-Herhangi bir Windows PC'de hiç kurulum yapmadan çalıştırmak isterseniz geliştirme bilgisayarınızda **`BuildExe.bat`** dosyasına çift tıklayın:
-- `dist\SaveGuard.exe` tek dosya uygulaması üretilir.
-- Bu `.exe` dosyasını **GitHub Releases**'a yükleyebilir veya USB'ye kopyalayabilirsiniz; Görev Zamanlayıcı dahil tüm özellikler Python olmadan da çalışır.
+### Option 1: One-Click Auto Setup (Recommended)
+Download this repository (`Code → Download ZIP` or `git clone`) and double-click **`Setup.bat`** (or **`SaveGuard.bat`** / **`Kurulum.bat`**):
+1. If Python 3.10+ is not installed, `Setup.bat` automatically installs **Python 3.12** via Windows `winget`.
+2. Creates a local `.venv` and installs `customtkinter` from `requirements.txt`.
+3. Optionally creates a Desktop shortcut and launches SaveGuard.
 
-## Otomatik 5 Dakika Başlangıç Görevini Aktifleştirme
-1. `SaveGuard.bat` (veya `SaveGuard.exe`) ile uygulamayı açın.
-2. Sol menüden **Ayarlar & Zamanlayıcı** sekmesine geçin.
-3. `C:` / `D:` hedef yollarını ve gecikme süresini (`5` dakika) doğrulayıp **Görevi Kur / Güncelle** butonuna tıklayın.
+### Option 2: Standalone `.EXE` (No Python Required)
+Double-click **`BuildExe.bat`** on your dev PC to generate a single portable `dist\SaveGuard.exe` (works with Task Scheduler without Python).
 
-## Geliştirme & Testler
+---
+
+## Enabling the 5-Minute Startup Auto-Backup
+1. Launch SaveGuard via `SaveGuard.bat`.
+2. Open **Settings & Schedule** in the left sidebar.
+3. Verify your target folders and delay (`5` minutes), then click **Install / Update Task**.
+
+---
+
+## Türkçe Özet
+SaveGuard, oyun save dosyalarını **taşımadan yalnızca kopyalayarak** hem `C:` hem `D:` disklerine otomatik yedekler ve her oyun için son **5 sürümü** saklar. Uygulama varsayılan olarak **İngilizce** açılır; sol menüdeki veya **Settings** sekmesindeki dil menüsünden tek tıkla **Türkçe**'ye geçebilirsiniz. Yeni bir bilgisayarda **`Setup.bat`** veya **`Kurulum.bat`** dosyasına çift tıklamanız yeterlidir.
+
+---
+
+## Development & Tests
 
 ```powershell
 .\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt

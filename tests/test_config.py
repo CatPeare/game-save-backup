@@ -21,18 +21,19 @@ from src.notifier import build_toast_ps_script
 
 def test_default_config_values():
     cfg = AppConfig()
-    assert cfg.backup_targets == [r"C:\OyunSaveYedekleri", r"D:\OyunSaveYedekleri"]
+    assert cfg.backup_targets == [r"C:\GameSaveBackups", r"D:\GameSaveBackups"]
     assert cfg.keep_old_versions == 4
     assert cfg.max_versions == 5
     assert cfg.startup_delay_minutes == 5
     assert cfg.ignored_scan_paths == []
+    assert cfg.language == "en"
 
 
 def test_sanitize_folder_name():
     assert sanitize_folder_name("Baldur's Gate 3: Deluxe?") == "Baldur's Gate 3_ Deluxe_"
     assert sanitize_folder_name("  CON  ") == "CON_Game"
     assert sanitize_folder_name("NUL") == "NUL_Game"
-    assert sanitize_folder_name("...") == "Oyun"
+    assert sanitize_folder_name("...") == "Game"
     assert sanitize_folder_name("Elden   Ring...") == "Elden Ring"
 
 

@@ -33,6 +33,7 @@ from .config import (
     win_long_path,
 )
 from .hasher import SourceSnapshot, scan_sources
+from .i18n import t
 from .models import (
     AppConfig,
     GameBackupResult,
@@ -91,9 +92,7 @@ def _copy_file_readonly_safe(src: Path, dst: Path, *, retry_delay: float = 2.0) 
             if attempt == 0 and retry_delay > 0:
                 time.sleep(retry_delay)
                 continue
-            raise PermissionError(
-                f"Dosya şu an başka bir program (oyun) tarafından kullanılıyor olabilir: {src.name}"
-            ) from exc
+            raise PermissionError(t("err_file_locked", name=src.name)) from exc
 
 
 def paths_overlap(path_a: Path | str, path_b: Path | str) -> bool:
@@ -331,13 +330,9 @@ class BackupEngine:
 
         self.state_store.save()
         if conflicts:
-            return (
-                False,
-                "Bazı hedeflerde eski yedek klasörü taşınamadı (aynı isimde klasör mevcut veya kilitli): "
-                + ", ".join(conflicts),
-            )
+            return False, t("err_rename_conflicts", conflicts=", ".join(conflicts))
         if moved:
-            return True, f"Mevcut yedek klasörleri '{new_safe}' adına taşındı."
+            return True, t("msg_rename_moved", name=new_safe)
         return True, ""
 
     def backup_game(
@@ -349,7 +344,7 @@ class BackupEngine:
     ) -> GameBackupResult:
         """Scan a game's save folder(s) and copy to all configured targets if changed."""
         if progress_cb:
-            progress_cb(f"{game.name}: taranıyor...")
+            progress_cb(f"{game.name}: ...")
 
         excludes = self._merged_excludes(game)
         try:
@@ -359,37 +354,37 @@ class BackupEngine:
                 retry_delay=self.retry_delay,
             )
         except Exception as exc:
-            msg = f"Kaynak dosyalar okunamadı: {exc}"
+            msg = t("err_read_sources", err=exc)
             self.logger.error("[%s] %s", game.name, msg)
             outcomes = [
-                TargetBackupOutcome(target_root=t, status="error", message=msg)
-                for t in self.config.backup_targets
+                TargetBackupOutcome(target_root=t_root, status="error", message=msg)
+                for t_root in self.config.backup_targets
             ]
             return GameBackupResult(game_id=game.id, game_name=game.name, outcomes=outcomes)
 
         if not snapshot.existing_sources:
-            msg = "Kaynak save klasörü bulunamadı."
+            msg = t("err_missing_source")
             self.logger.warning("[%s] %s (%s)", game.name, msg, game.source_paths)
             outcomes = [
                 TargetBackupOutcome(
-                    target_root=t,
+                    target_root=t_root,
                     status="skipped_missing_source",
                     message=msg,
                 )
-                for t in self.config.backup_targets
+                for t_root in self.config.backup_targets
             ]
             return GameBackupResult(game_id=game.id, game_name=game.name, outcomes=outcomes)
 
         if snapshot.file_count == 0:
-            msg = "Kaynak klasörde yedeklenecek dosya yok."
+            msg = t("msg_empty_source")
             self.logger.info("[%s] %s", game.name, msg)
             outcomes = [
                 TargetBackupOutcome(
-                    target_root=t,
+                    target_root=t_root,
                     status="skipped_empty",
                     message=msg,
                 )
-                for t in self.config.backup_targets
+                for t_root in self.config.backup_targets
             ]
             return GameBackupResult(game_id=game.id, game_name=game.name, outcomes=outcomes)
 
@@ -406,9 +401,7 @@ class BackupEngine:
 
             # Overlap guard: prevent infinite recursive copy when source & target are nested
             if any(paths_overlap(src, target_root) for src in snapshot.existing_sources):
-                msg = (
-                    f"Kaynak ve hedef klasör iç içe olamaz (sonsuz kopyalama koruması): {target_root_str}"
-                )
+                msg = t("err_paths_overlap", target=target_root_str)
                 self.logger.error("[%s] %s", game.name, msg)
                 outcomes.append(
                     TargetBackupOutcome(target_root=target_root_str, status="error", message=msg)
@@ -416,7 +409,7 @@ class BackupEngine:
                 continue
 
             if not _is_target_drive_available(target_root):
-                msg = f"Hedef disk erişilemiyor: {target_root_str}"
+                msg = t("err_drive_unavailable", target=target_root_str)
                 self.logger.error("[%s] %s", game.name, msg)
                 outcomes.append(
                     TargetBackupOutcome(
@@ -439,7 +432,7 @@ class BackupEngine:
                             version_name=existing_ver,
                             file_count=snapshot.file_count,
                             total_bytes=snapshot.total_bytes,
-                            message="Değişiklik yok, mevcut yedek güncel.",
+                            message=t("msg_unchanged"),
                         )
                     )
                     continue
@@ -449,10 +442,12 @@ class BackupEngine:
                 target_root, snapshot.total_bytes, self.config.min_free_space_mb
             )
             if not has_space:
-                msg = (
-                    f"Hedef diskte yeterli boş alan yok ({target_root_str}): "
-                    f"Boş {format_bytes(free_bytes)}, gerekli {format_bytes(snapshot.total_bytes)} "
-                    f"+ {self.config.min_free_space_mb} MB güvenlik payı."
+                msg = t(
+                    "err_low_disk_space",
+                    target=target_root_str,
+                    free=format_bytes(free_bytes),
+                    needed=format_bytes(snapshot.total_bytes),
+                    margin=self.config.min_free_space_mb,
                 )
                 self.logger.error("[%s] %s", game.name, msg)
                 outcomes.append(
@@ -461,7 +456,7 @@ class BackupEngine:
                 continue
 
             if progress_cb:
-                progress_cb(f"{game.name}: {target_root_str} hedefine kopyalanıyor...")
+                progress_cb(f"{game.name} -> {target_root_str}")
 
             game_dir = target_root / safe_game_name
             staging_dir = game_dir / f"{STAGING_PREFIX}{base_timestamp}_{uuid.uuid4().hex[:6]}"
@@ -530,12 +525,14 @@ class BackupEngine:
                     total_bytes=snapshot.total_bytes,
                 )
 
-                msg = (
-                    f"Yedeklendi: {version_name} "
-                    f"({snapshot.file_count} dosya, {format_bytes(snapshot.total_bytes)})"
+                msg = t(
+                    "msg_backed_up",
+                    ver=version_name,
+                    files=snapshot.file_count,
+                    size=format_bytes(snapshot.total_bytes),
                 )
                 if pruned:
-                    msg += f" | {len(pruned)} eski sürüm temizlendi"
+                    msg += t("msg_pruned_suffix", count=len(pruned))
                 self.logger.info("[%s] [%s] %s", game.name, target_root_str, msg)
 
                 outcomes.append(
@@ -556,7 +553,7 @@ class BackupEngine:
                         remove_tree_safe(staging_dir)
                     except OSError:
                         pass
-                msg = f"Kopyalama hatası ({target_root_str}): {exc}"
+                msg = t("err_copy_failed", target=target_root_str, err=exc)
                 self.logger.error("[%s] %s", game.name, msg)
                 outcomes.append(
                     TargetBackupOutcome(
@@ -594,20 +591,21 @@ class BackupEngine:
             results: list[GameBackupResult] = []
             for idx, game in enumerate(selected, start=1):
                 if progress_cb:
-                    progress_cb(f"[{idx}/{len(selected)}] {game.name} kontrol ediliyor...")
+                    progress_cb(f"[{idx}/{len(selected)}] {game.name}")
                 results.append(self.backup_game(game, force=force, progress_cb=progress_cb))
 
             backed_up_count = sum(1 for r in results if r.any_backed_up)
             unchanged_count = sum(1 for r in results if r.all_unchanged)
             error_count = sum(1 for r in results if r.any_error)
-            summary = (
-                f"{backed_up_count} yedeklendi, "
-                f"{unchanged_count} değişiklik yok, "
-                f"{error_count} hata"
+            summary = t(
+                "summary_run",
+                backed=backed_up_count,
+                unchanged=unchanged_count,
+                errors=error_count,
             )
             self.state_store.set_last_run(datetime.now().isoformat(timespec="seconds"), summary)
             self.state_store.save()
-            self.logger.info("Yedekleme turu tamamlandı: %s", summary)
+            self.logger.info("Backup run finished: %s", summary)
             return results
 
     def list_versions(self, game: GameEntry) -> list[VersionInfo]:
@@ -732,14 +730,14 @@ class BackupEngine:
         if not ver_dir.exists():
             return RestoreResult(
                 success=False,
-                message=f"Yedek klasörü bulunamadı: {ver_dir}",
+                message=t("err_restore_missing_dir", path=ver_dir),
             )
 
         mappings = version.source_mappings
         if not mappings:
             return RestoreResult(
                 success=False,
-                message="Bu yedek sürümünde kaynak yol bilgisi (_backup_meta.json) bulunamadı.",
+                message=t("err_restore_no_meta"),
             )
 
         safety_path_str: str | None = None
@@ -784,7 +782,7 @@ class BackupEngine:
                         pass
                 return RestoreResult(
                     success=False,
-                    message=f"Güvenlik kopyası alınırken hata oluştu, geri yükleme iptal edildi: {exc}",
+                    message=t("err_restore_safety_failed", err=exc),
                 )
 
         restored_files = 0
@@ -826,7 +824,7 @@ class BackupEngine:
                             restored_files += 1
                     restored_paths.append(str(orig_path))
         except Exception as exc:
-            msg = f"Geri yükleme sırasında hata oluştu: {exc}"
+            msg = t("err_restore_failed", err=exc)
             self.logger.error("[%s] %s", version.game_name, msg)
             return RestoreResult(
                 success=False,
@@ -836,10 +834,10 @@ class BackupEngine:
                 message=msg,
             )
 
-        mode_txt = " (temiz geri yükleme)" if clean_restore else ""
-        msg = f"{restored_files} dosya başarıyla geri yüklendi{mode_txt}."
+        mode_txt = t("msg_restore_clean_suffix") if clean_restore else ""
+        msg = t("msg_restore_ok", files=restored_files, mode=mode_txt)
         if safety_path_str:
-            msg += f" Önceki halin kopyası: {safety_path_str}"
+            msg += t("msg_restore_safety_suffix", path=safety_path_str)
         self.logger.info("[%s] %s", version.game_name, msg)
         return RestoreResult(
             success=True,

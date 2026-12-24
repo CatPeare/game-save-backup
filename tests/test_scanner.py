@@ -78,7 +78,7 @@ def test_scanner_discovers_all_tiers_and_resolves_steam_names(tmp_path: Path):
     by_name = {c.name: c for c in candidates}
     assert "Elden Ring" in by_name
     assert by_name["Elden Ring"].already_added is True
-    assert by_name["Elden Ring"].category == "Bilinen Oyun"
+    assert by_name["Elden Ring"].category == "Known Game"
 
     assert "CustomRPG" in by_name
     assert by_name["CustomRPG"].category == "My Games"

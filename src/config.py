@@ -12,6 +12,7 @@ import sys
 from typing import Any
 import uuid
 
+from .i18n import t
 from .models import AppConfig
 
 
@@ -41,7 +42,7 @@ def sanitize_folder_name(name: str) -> str:
     cleaned = _INVALID_WIN_CHARS_RE.sub("_", name.strip())
     cleaned = re.sub(r"\s+", " ", cleaned).strip(" .")
     if not cleaned:
-        cleaned = "Oyun"
+        cleaned = "Game"
     if cleaned.upper() in _WINDOWS_RESERVED_NAMES:
         cleaned = f"{cleaned}_Game"
     return cleaned[:120]
@@ -148,7 +149,7 @@ class BackupLock:
 
     def __enter__(self) -> "BackupLock":
         if not self.acquire():
-            raise BackupLockError("Başka bir SaveGuard yedekleme işlemi şu an çalışıyor.")
+            raise BackupLockError(t("err_lock_busy"))
         return self
 
     def __exit__(self, exc_type, exc, tb) -> None:

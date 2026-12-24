@@ -11,6 +11,7 @@ import time
 from typing import Sequence
 
 from .config import win_long_path
+from .i18n import t
 
 
 HASH_CHUNK_SIZE = 65536
@@ -84,13 +85,9 @@ def _hash_file_with_retry(
             if attempt == 0 and retry_delay > 0:
                 time.sleep(retry_delay)
                 continue
-            raise PermissionError(
-                f"Dosya şu an başka bir program (oyun) tarafından kullanılıyor olabilir: {abs_path.name}"
-            ) from exc
+            raise PermissionError(t("err_file_locked", name=abs_path.name)) from exc
         except FileNotFoundError as exc:
-            raise FileNotFoundError(
-                f"Tarama sırasında dosya kayboldu veya taşındı: {abs_path.name}"
-            ) from exc
+            raise FileNotFoundError(t("err_file_vanished", name=abs_path.name)) from exc
     if last_err:
         raise last_err
 

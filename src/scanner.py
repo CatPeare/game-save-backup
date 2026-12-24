@@ -19,6 +19,7 @@ from typing import Callable, Iterable
 import uuid
 
 from .config import win_long_path
+from .i18n import t
 from .models import GameEntry, ScanCandidate
 
 
@@ -693,16 +694,16 @@ def scan_for_game_saves(
 
     # 1. Curated popular game catalog
     if progress_cb:
-        progress_cb("Bilinen oyun katalogu taranıyor...")
+        progress_cb(t("scan_prog_catalog"))
     for display_name, root_key, rel_subpath in KNOWN_GAME_CATALOG:
         for base in roots.get(root_key, []):
             candidate_path = base / rel_subpath
             if candidate_path.exists() and candidate_path.is_dir():
-                _register(display_name, candidate_path, "Bilinen Oyun")
+                _register(display_name, candidate_path, "Known Game")
 
     # 2. Documents/My Games/*
     if progress_cb:
-        progress_cb("Documents\\My Games taranıyor...")
+        progress_cb(t("scan_prog_my_games"))
     for doc_root in roots.get("documents", []):
         my_games = doc_root / "My Games"
         if my_games.exists() and my_games.is_dir():
@@ -722,7 +723,7 @@ def scan_for_game_saves(
                     try:
                         for sub in sorted(child.iterdir(), key=lambda p: p.name.lower()):
                             if sub.is_dir():
-                                _register(sub.name, sub, f"Belgeler ({child.name})")
+                                _register(sub.name, sub, f"Documents ({child.name})")
                     except OSError:
                         pass
         except OSError:
@@ -730,7 +731,7 @@ def scan_for_game_saves(
 
     # 3. Saved Games/*
     if progress_cb:
-        progress_cb("Saved Games klasörü taranıyor...")
+        progress_cb(t("scan_prog_saved_games"))
     for sg_root in roots.get("saved_games", []):
         try:
             for child in sorted(sg_root.iterdir(), key=lambda p: p.name.lower()):
@@ -750,7 +751,7 @@ def scan_for_game_saves(
 
     # 4. Unreal Engine saves in AppData\Local\*\Saved\SaveGames
     if progress_cb:
-        progress_cb("Unreal Engine oyun kayıtları taranıyor...")
+        progress_cb(t("scan_prog_unreal"))
     for local_root in roots.get("local", []):
         try:
             for child in sorted(local_root.iterdir(), key=lambda p: p.name.lower()):
@@ -764,7 +765,7 @@ def scan_for_game_saves(
 
     # 5. Unity / LocalLow heuristics: AppData\LocalLow\<Studio>\<Game>
     if progress_cb:
-        progress_cb("Unity / LocalLow klasörleri taranıyor...")
+        progress_cb(t("scan_prog_unity"))
     for ll_root in roots.get("locallow", []):
         try:
             for studio in sorted(ll_root.iterdir(), key=lambda p: p.name.lower()):
@@ -789,7 +790,7 @@ def scan_for_game_saves(
         steam_root = steam_root_override if steam_root_override is not None else _find_steam_root()
         if steam_root and (steam_root / "userdata").exists():
             if progress_cb:
-                progress_cb("Steam userdata kayıtları taranıyor...")
+                progress_cb(t("scan_prog_steam"))
             app_names = _load_steam_app_names(steam_root)
             userdata_dir = steam_root / "userdata"
             try:

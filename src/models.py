@@ -8,8 +8,8 @@ import uuid
 
 
 DEFAULT_BACKUP_TARGETS = [
-    r"C:\OyunSaveYedekleri",
-    r"D:\OyunSaveYedekleri",
+    r"C:\GameSaveBackups",
+    r"D:\GameSaveBackups",
 ]
 
 DEFAULT_EXCLUDE_PATTERNS = [
@@ -75,6 +75,7 @@ class AppConfig:
     show_notifications: bool = True
     silent_when_unchanged: bool = True
     appearance_mode: str = "dark"
+    language: str = "en"
     games: list[GameEntry] = field(default_factory=list)
 
     @property
@@ -94,6 +95,7 @@ class AppConfig:
             "show_notifications": bool(self.show_notifications),
             "silent_when_unchanged": bool(self.silent_when_unchanged),
             "appearance_mode": self.appearance_mode,
+            "language": self.language,
             "games": [g.to_dict() for g in self.games],
         }
 
@@ -121,6 +123,7 @@ class AppConfig:
             show_notifications=bool(data.get("show_notifications", True)),
             silent_when_unchanged=bool(data.get("silent_when_unchanged", True)),
             appearance_mode=str(data.get("appearance_mode", "dark")),
+            language=str(data.get("language", "en")).strip().lower() if str(data.get("language", "en")).strip().lower() in ("en", "tr") else "en",
             games=games,
         )
 

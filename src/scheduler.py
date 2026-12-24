@@ -14,6 +14,7 @@ import xml.etree.ElementTree as ET
 from xml.sax.saxutils import escape as xml_escape
 
 from .config import PROJECT_ROOT
+from .i18n import t
 
 
 DEFAULT_TASK_NAME = "SaveGuard_AutoBackup"
@@ -106,7 +107,7 @@ def build_task_xml(
     return f"""<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
-    <Description>SaveGuard - PC acildiktan {delay} dakika sonra oyun save dosyalarini otomatik yedekler.</Description>
+    <Description>SaveGuard - Automatically backs up game save files {delay} minute(s) after logon.</Description>
     <Author>{xml_escape(uid or "SaveGuard")}</Author>
   </RegistrationInfo>
   <Triggers>
@@ -174,7 +175,7 @@ def install_task(
 ) -> tuple[bool, str]:
     """Create or update the Windows Scheduled Task without needing Admin rights."""
     if os.name != "nt":
-        return False, "Görev Zamanlayıcı yalnızca Windows'ta desteklenir."
+        return False, t("sched_windows_only")
 
     xml_text = build_task_xml(delay_minutes=delay_minutes, working_dir=project_root)
     tmp_file = None
@@ -194,14 +195,11 @@ def install_task(
             **_subprocess_kwargs(),
         )
         if proc.returncode == 0:
-            return (
-                True,
-                f"Otomatik görev kuruldu: PC açıldıktan {delay_minutes} dakika sonra çalışacak.",
-            )
+            return True, t("sched_installed_ok", delay=delay_minutes)
         detail = (proc.stderr or proc.stdout or "").strip()
-        return False, f"Görev oluşturulamadı (kod {proc.returncode}): {detail}"
+        return False, t("sched_create_failed", code=proc.returncode, detail=detail)
     except Exception as exc:
-        return False, f"Görev Zamanlayıcı hatası: {exc}"
+        return False, t("sched_generic_error", err=exc)
     finally:
         if tmp_file and tmp_file.exists():
             try:
@@ -213,7 +211,7 @@ def install_task(
 def uninstall_task(task_name: str = DEFAULT_TASK_NAME) -> tuple[bool, str]:
     """Delete the Windows Scheduled Task."""
     if os.name != "nt":
-        return False, "Görev Zamanlayıcı yalnızca Windows'ta desteklenir."
+        return False, t("sched_windows_only")
     try:
         proc = subprocess.run(
             ["schtasks.exe", "/Delete", "/TN", task_name, "/F"],
@@ -221,17 +219,17 @@ def uninstall_task(task_name: str = DEFAULT_TASK_NAME) -> tuple[bool, str]:
             **_subprocess_kwargs(),
         )
         if proc.returncode == 0:
-            return True, "Otomatik yedekleme görevi kaldırıldı."
+            return True, t("sched_deleted_ok")
         detail = (proc.stderr or proc.stdout or "").strip()
-        return False, f"Görev kaldırılamadı: {detail}"
+        return False, t("sched_delete_failed", detail=detail)
     except Exception as exc:
-        return False, f"Görev kaldırma hatası: {exc}"
+        return False, t("sched_delete_error", err=exc)
 
 
 def run_task_now(task_name: str = DEFAULT_TASK_NAME) -> tuple[bool, str]:
     """Trigger the registered Scheduled Task immediately for testing."""
     if os.name != "nt":
-        return False, "Yalnızca Windows'ta desteklenir."
+        return False, t("sched_windows_only")
     try:
         proc = subprocess.run(
             ["schtasks.exe", "/Run", "/TN", task_name],
@@ -239,11 +237,11 @@ def run_task_now(task_name: str = DEFAULT_TASK_NAME) -> tuple[bool, str]:
             **_subprocess_kwargs(),
         )
         if proc.returncode == 0:
-            return True, "Zamanlanmış görev arka planda tetiklendi."
+            return True, t("sched_run_ok")
         detail = (proc.stderr or proc.stdout or "").strip()
-        return False, f"Görev çalıştırılamadı: {detail}"
+        return False, t("sched_run_failed", detail=detail)
     except Exception as exc:
-        return False, f"Görev çalıştırma hatası: {exc}"
+        return False, t("sched_run_error", err=exc)
 
 
 def get_task_status(task_name: str = DEFAULT_TASK_NAME) -> TaskStatus:

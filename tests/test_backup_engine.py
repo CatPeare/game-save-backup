@@ -242,7 +242,7 @@ def test_paths_overlap_blocks_nested_target(tmp_path: Path):
     engine = BackupEngine(cfg, StateStore(tmp_path / "data"), retry_delay=0.0)
     res = engine.backup_game(game)
     assert res.any_error is True
-    assert "iç içe" in res.outcomes[0].message
+    assert "nested" in res.outcomes[0].message.lower() or "iç içe" in res.outcomes[0].message.lower()
 
 
 def test_low_disk_space_guard_aborts_before_copying(tmp_path: Path):
@@ -257,7 +257,10 @@ def test_low_disk_space_guard_aborts_before_copying(tmp_path: Path):
 
     res = engine.backup_game(game)
     assert res.any_error is True
-    assert all("boş alan" in o.message.lower() for o in res.outcomes)
+    assert all(
+        ("free space" in o.message.lower() or "boş alan" in o.message.lower())
+        for o in res.outcomes
+    )
     assert not (target_c / "TinyGame").exists()
 
 
@@ -310,4 +313,4 @@ def test_restore_respects_backup_lock(tmp_path: Path):
     with BackupLock(state.data_dir):
         res = engine.restore_version(ver)
         assert res.success is False
-        assert "çalışıyor" in res.message.lower()
+        assert "running" in res.message.lower() or "çalışıyor" in res.message.lower()

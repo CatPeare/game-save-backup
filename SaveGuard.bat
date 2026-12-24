@@ -3,9 +3,9 @@ setlocal
 cd /d "%~dp0"
 
 if not exist ".venv\Scripts\pythonw.exe" (
-    call "%~dp0Kurulum.bat" --auto
+    call "%~dp0Setup.bat" --auto
     if errorlevel 1 (
-        echo Kurulum basarisiz oldu. Lutfen Kurulum.bat dosyasini calistirip hatayi inceleyin.
+        echo Setup failed. Please run Setup.bat to inspect the error.
         pause
         exit /b 1
     )
