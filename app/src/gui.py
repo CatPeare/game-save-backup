@@ -3669,15 +3669,38 @@ class SaveGuardApp(ctk.CTk):
         self._task_status = st
         self._update_scheduler_badges()
 
+    @staticmethod
+    def _compact_sched_time(ts: str | None) -> str:
+        if not ts:
+            return ""
+        clean = ts.replace("T", " ").strip()
+        today = datetime.now().strftime("%Y-%m-%d")
+        if clean.startswith(today) and len(clean) >= 16:
+            return clean[11:16]
+        return clean[:16]
+
     def _update_scheduler_badges(self) -> None:
         st = self._task_status
         if st.installed and st.enabled:
             delay = st.delay_minutes or self.config.startup_delay_minutes
             rep = st.repeat_interval_hours
-            last_txt = t("sched_last_run", time=st.last_run_time) if st.last_run_time else t("sched_next_logon")
+            last_s = self._compact_sched_time(st.last_run_time)
+            next_s = self._compact_sched_time(st.next_run_time)
+            if last_s and next_s:
+                timing_txt = t("sched_last_and_next", last=last_s, next=next_s)
+            elif next_s:
+                timing_txt = t("sched_next_run", time=next_s)
+            elif last_s:
+                timing_txt = t("sched_last_run", time=last_s)
+            else:
+                timing_txt = t("sched_next_logon")
+
             if rep > 0:
+                sidebar_txt = t("sched_active_short_repeat", delay=delay, hours=rep)
+                if next_s:
+                    sidebar_txt += f"\n{t('sched_next_run', time=next_s)}"
                 self.sidebar_task_label.configure(
-                    text=t("sched_active_short_repeat", delay=delay, hours=rep),
+                    text=sidebar_txt,
                     text_color=COLOR_PRIMARY,
                 )
                 self.kpi_sched_val.configure(
@@ -3685,17 +3708,17 @@ class SaveGuardApp(ctk.CTk):
                     text_color=COLOR_PRIMARY,
                 )
                 self.sched_detail_label.configure(
-                    text=t("sched_detail_active_repeat", delay=delay, hours=rep, last=last_txt),
+                    text=t("sched_detail_active_repeat", delay=delay, hours=rep, last=timing_txt),
                     text_color=COLOR_PRIMARY,
                 )
             else:
                 self.sidebar_task_label.configure(text=t("sched_active_short", delay=delay), text_color=COLOR_PRIMARY)
                 self.kpi_sched_val.configure(text=t("sched_active_kpi", delay=delay), text_color=COLOR_PRIMARY)
                 self.sched_detail_label.configure(
-                    text=t("sched_detail_active", delay=delay, last=last_txt),
+                    text=t("sched_detail_active", delay=delay, last=timing_txt),
                     text_color=COLOR_PRIMARY,
                 )
-            self.kpi_sched_sub.configure(text=last_txt)
+            self.kpi_sched_sub.configure(text=timing_txt)
         else:
             self.sidebar_task_label.configure(text=t("sched_inactive_short"), text_color=COLOR_AMBER)
             self.kpi_sched_val.configure(text=t("sched_inactive_short"), text_color=COLOR_AMBER)

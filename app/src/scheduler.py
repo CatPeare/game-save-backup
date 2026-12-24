@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 import json
 import os
 from pathlib import Path
@@ -33,6 +34,7 @@ class TaskStatus:
     command: str = ""
     arguments: str = ""
     last_run_time: str | None = None
+    next_run_time: str | None = None
     last_result: int | None = None
     error: str | None = None
 
@@ -76,13 +78,14 @@ def build_task_xml(
     *,
     delay_minutes: int = 5,
     repeat_interval_hours: int = 2,
+    start_boundary: datetime | None = None,
     python_exe: Path | None = None,
     script_path: Path | None = None,
     working_dir: Path | None = None,
     user_id: str | None = None,
     frozen_exe: Path | None = None,
 ) -> str:
-    """Build a Windows Task Scheduler v1.2 XML definition (runs at logon + delay + optional hourly repeat).
+    """Build a Windows Task Scheduler v1.2 XML definition (logon + delay, plus optional hourly TimeTrigger).
 
     Supports both standard Python execution (`pythonw.exe "app\\run_backup.py" --silent --notify`)
     and standalone PyInstaller executable mode (`SaveGuard.exe --backup --silent --notify`).
@@ -106,13 +109,19 @@ def build_task_xml(
 
     uid = user_id if user_id is not None else _current_windows_user_id()
     user_block = f"<UserId>{xml_escape(uid)}</UserId>" if uid else ""
-    rep_block = ""
+    time_trigger_block = ""
     if repeat_hours > 0:
-        rep_block = (
-            f"<Repetition>\n"
+        first_run = start_boundary or (datetime.now() + timedelta(hours=repeat_hours)).replace(microsecond=0)
+        boundary_iso = first_run.strftime("%Y-%m-%dT%H:%M:%S")
+        time_trigger_block = (
+            f"\n    <TimeTrigger>\n"
+            f"      <Repetition>\n"
             f"        <Interval>PT{repeat_hours}H</Interval>\n"
             f"        <StopAtDurationEnd>false</StopAtDurationEnd>\n"
-            f"      </Repetition>\n      "
+            f"      </Repetition>\n"
+            f"      <StartBoundary>{boundary_iso}</StartBoundary>\n"
+            f"      <Enabled>true</Enabled>\n"
+            f"    </TimeTrigger>"
         )
     desc_repeat = f" and every {repeat_hours} hour(s)" if repeat_hours > 0 else ""
 
@@ -124,10 +133,10 @@ def build_task_xml(
   </RegistrationInfo>
   <Triggers>
     <LogonTrigger>
-      {rep_block}<Enabled>true</Enabled>
+      <Enabled>true</Enabled>
       {user_block}
       <Delay>PT{delay}M</Delay>
-    </LogonTrigger>
+    </LogonTrigger>{time_trigger_block}
   </Triggers>
   <Principals>
     <Principal id="Author">
@@ -287,7 +296,9 @@ def get_task_status(task_name: str = DEFAULT_TASK_NAME) -> TaskStatus:
         root = ET.fromstring(xml_str)
         enabled_el = root.find(".//t:Settings/t:Enabled", _TASK_NS)
         delay_el = root.find(".//t:Triggers/t:LogonTrigger/t:Delay", _TASK_NS)
-        rep_el = root.find(".//t:Triggers/t:LogonTrigger/t:Repetition/t:Interval", _TASK_NS)
+        rep_el = root.find(".//t:Triggers/t:TimeTrigger/t:Repetition/t:Interval", _TASK_NS)
+        if rep_el is None:
+            rep_el = root.find(".//t:Triggers/t:LogonTrigger/t:Repetition/t:Interval", _TASK_NS)
         cmd_el = root.find(".//t:Actions/t:Exec/t:Command", _TASK_NS)
         args_el = root.find(".//t:Actions/t:Exec/t:Arguments", _TASK_NS)
 
@@ -299,13 +310,17 @@ def get_task_status(task_name: str = DEFAULT_TASK_NAME) -> TaskStatus:
         arguments = (args_el.text or "").strip() if args_el is not None else ""
 
         last_run_time = None
+        next_run_time = None
         last_result = None
         try:
             safe_name = task_name.replace("'", "''")
             ps_cmd = (
                 f"$i = Get-ScheduledTaskInfo -TaskName '{safe_name}' -ErrorAction SilentlyContinue; "
-                "if ($i) { @{ LastRunTime = if ($i.LastRunTime -and $i.LastRunTime.Year -gt 1999) "
+                "if ($i) { @{ "
+                "LastRunTime = if ($i.LastRunTime -and $i.LastRunTime.Year -gt 1999) "
                 "{ $i.LastRunTime.ToString('yyyy-MM-dd HH:mm:ss') } else { $null }; "
+                "NextRunTime = if ($i.NextRunTime -and $i.NextRunTime.Year -gt 1999) "
+                "{ $i.NextRunTime.ToString('yyyy-MM-dd HH:mm:ss') } else { $null }; "
                 "LastTaskResult = $i.LastTaskResult } | ConvertTo-Json -Compress }"
             )
             ps_proc = subprocess.run(
@@ -317,6 +332,7 @@ def get_task_status(task_name: str = DEFAULT_TASK_NAME) -> TaskStatus:
                 info = json.loads(ps_proc.stdout.strip())
                 if isinstance(info, dict):
                     last_run_time = info.get("LastRunTime")
+                    next_run_time = info.get("NextRunTime")
                     if info.get("LastTaskResult") is not None:
                         last_result = int(info["LastTaskResult"])
         except Exception:
@@ -331,6 +347,7 @@ def get_task_status(task_name: str = DEFAULT_TASK_NAME) -> TaskStatus:
             command=command,
             arguments=arguments,
             last_run_time=last_run_time,
+            next_run_time=next_run_time,
             last_result=last_result,
         )
     except Exception as exc:

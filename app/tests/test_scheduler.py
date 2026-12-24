@@ -38,16 +38,17 @@ def test_build_task_xml_contains_logon_delay_and_least_privilege(tmp_path: Path)
     ns = {"t": "http://schemas.microsoft.com/windows/2004/02/mit/task"}
 
     assert root.findtext(".//t:Triggers/t:LogonTrigger/t:Delay", namespaces=ns) == "PT5M"
-    assert root.findtext(".//t:Triggers/t:LogonTrigger/t:Repetition/t:Interval", namespaces=ns) == "PT2H"
+    assert root.findtext(".//t:Triggers/t:TimeTrigger/t:Repetition/t:Interval", namespaces=ns) == "PT2H"
+    assert root.findtext(".//t:Triggers/t:TimeTrigger/t:StartBoundary", namespaces=ns) is not None
     assert root.findtext(".//t:Principals/t:Principal/t:RunLevel", namespaces=ns) == "LeastPrivilege"
     assert root.findtext(".//t:Settings/t:DisallowStartIfOnBatteries", namespaces=ns) == "false"
     assert root.findtext(".//t:Actions/t:Exec/t:Command", namespaces=ns).endswith("pythonw.exe")
     assert "--silent --notify" in (root.findtext(".//t:Actions/t:Exec/t:Arguments", namespaces=ns) or "")
 
-    # Verify repeat_interval_hours=0 omits Repetition block
+    # Verify repeat_interval_hours=0 omits TimeTrigger block
     xml_no_rep = build_task_xml(delay_minutes=5, repeat_interval_hours=0, working_dir=tmp_path, user_id=r"TESTPC\Talha")
     root_no_rep = ET.fromstring(xml_no_rep.replace('encoding="UTF-16"', 'encoding="UTF-8"'))
-    assert root_no_rep.find(".//t:Triggers/t:LogonTrigger/t:Repetition", namespaces=ns) is None
+    assert root_no_rep.find(".//t:Triggers/t:TimeTrigger", namespaces=ns) is None
 
 
 def test_build_task_xml_frozen_exe_mode(tmp_path: Path):
@@ -77,6 +78,7 @@ def test_windows_task_scheduler_live_roundtrip():
         assert st.enabled is True
         assert st.delay_minutes == 5
         assert st.repeat_interval_hours == 2
+        assert st.next_run_time is not None
         assert "run_backup.py" in st.arguments
     finally:
         ok_del, _ = uninstall_task(task_name=test_task_name)
