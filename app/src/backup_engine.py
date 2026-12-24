@@ -34,6 +34,8 @@ from .config import (
     StateStore,
     atomic_write_json,
     format_bytes,
+    portabilize_path,
+    resolve_restore_target_path,
     sanitize_folder_name,
     win_long_path,
 )
@@ -270,6 +272,54 @@ def _dir_size_and_count(directory: Path) -> tuple[int, int]:
     return count, total
 
 
+def _quick_version_file_map(ver_dir: Path) -> dict[str, str]:
+    """Build lightweight relative-path -> 'size:mtime_ns' map for legacy versions lacking `file_hashes`."""
+    mapping: dict[str, str] = {}
+    if not ver_dir.exists():
+        return mapping
+    try:
+        for root, _, filenames in os.walk(ver_dir):
+            root_p = Path(root)
+            rel_root = root_p.relative_to(ver_dir)
+            for fname in filenames:
+                if fname == META_FILENAME and rel_root == Path("."):
+                    continue
+                rel_key = (rel_root / fname).as_posix() if rel_root != Path(".") else fname
+                try:
+                    st = os.stat(win_long_path(root_p / fname))
+                    mapping[rel_key] = f"sz:{st.st_size}:{st.st_mtime_ns}"
+                except OSError:
+                    continue
+    except OSError:
+        pass
+    return mapping
+
+
+def _display_rel_filename(rel_key: str) -> str:
+    """Shorten '<subdir>/<file>' to '<file>' for readable UI change summaries."""
+    if "/" in rel_key:
+        return rel_key.split("/", 1)[1]
+    return rel_key
+
+
+def resolve_restore_mappings(
+    version: VersionInfo,
+    *,
+    adapt_paths: bool = True,
+    roots_override: dict[str, Path] | None = None,
+) -> list[tuple[dict[str, Any], Path, bool]]:
+    """Return `(mapping_entry, resolved_target_path, was_adapted)` for every source in `version`."""
+    resolved: list[tuple[dict[str, Any], Path, bool]] = []
+    for entry in version.source_mappings:
+        target_path, was_adapted = resolve_restore_target_path(
+            entry,
+            adapt_paths=adapt_paths,
+            roots_override=roots_override,
+        )
+        resolved.append((entry, target_path, was_adapted))
+    return resolved
+
+
 class BackupEngine:
     """Executes copy-only versioned backups, hardlink deduplication, pinning, and safe restores."""
 
@@ -479,6 +529,7 @@ class BackupEngine:
                 "source_mappings": [
                     {
                         "source": str(src_path),
+                        "portable_source": portabilize_path(str(src_path)),
                         "subdir": subdir_name,
                         "is_file": src_path.is_file(),
                     }
@@ -866,8 +917,8 @@ class BackupEngine:
             updated.append(str(vdir))
         return updated
 
-    def list_versions(self, game: GameEntry) -> list[VersionInfo]:
-        """Inspect all configured backup targets and list available versions for a game."""
+    def list_versions(self, game: GameEntry, *, include_diffs: bool = True) -> list[VersionInfo]:
+        """Inspect all configured backup targets and list available versions with optional change diffs."""
         safe_game_name = sanitize_folder_name(game.name)
         versions: list[VersionInfo] = []
 
@@ -876,6 +927,9 @@ class BackupEngine:
             if not _is_target_drive_available(target_root):
                 continue
             game_dir = target_root / safe_game_name
+            target_versions: list[VersionInfo] = []
+            target_file_maps: list[tuple[dict[str, str], bool]] = []  # (map, is_sha256)
+
             for ver_dir in _list_version_dirs(game_dir):
                 meta = _read_version_meta(ver_dir)
                 created_at = str(meta.get("created_at") or ver_dir.name)
@@ -890,24 +944,190 @@ class BackupEngine:
                 if file_count == 0 and total_bytes == 0:
                     file_count, total_bytes = _dir_size_and_count(ver_dir)
 
-                versions.append(
-                    VersionInfo(
-                        game_name=game.name,
-                        target_root=target_root_str,
-                        version_name=ver_dir.name,
-                        version_path=str(ver_dir),
-                        created_at=created_at,
-                        content_hash=content_hash,
-                        file_count=file_count,
-                        total_bytes=total_bytes,
-                        source_mappings=source_mappings,
-                        pinned=pinned,
-                        note=note,
-                    )
+                vi = VersionInfo(
+                    game_name=game.name,
+                    target_root=target_root_str,
+                    version_name=ver_dir.name,
+                    version_path=str(ver_dir),
+                    created_at=created_at,
+                    content_hash=content_hash,
+                    file_count=file_count,
+                    total_bytes=total_bytes,
+                    source_mappings=source_mappings,
+                    pinned=pinned,
+                    note=note,
                 )
+                target_versions.append(vi)
+
+                if include_diffs:
+                    raw_fh = meta.get("file_hashes")
+                    if isinstance(raw_fh, dict) and raw_fh:
+                        fmap = {str(k): str(v) for k, v in raw_fh.items() if isinstance(v, str)}
+                        target_file_maps.append((fmap, True))
+                    else:
+                        target_file_maps.append((_quick_version_file_map(ver_dir), False))
+
+            if include_diffs and target_versions:
+                n = len(target_versions)
+                for idx, vi in enumerate(target_versions):
+                    if idx == n - 1:
+                        vi.is_initial = True
+                        vi.has_diff = True
+                        continue
+                    curr_map, curr_sha = target_file_maps[idx]
+                    prev_map, prev_sha = target_file_maps[idx + 1]
+                    # If one uses SHA-256 and the other legacy stat fallback, compare using quick stat maps for consistency
+                    if curr_sha != prev_sha:
+                        curr_cmp = _quick_version_file_map(Path(vi.version_path))
+                        prev_cmp = _quick_version_file_map(Path(target_versions[idx + 1].version_path))
+                    else:
+                        curr_cmp = curr_map
+                        prev_cmp = prev_map
+
+                    curr_keys = set(curr_cmp.keys())
+                    prev_keys = set(prev_cmp.keys())
+                    added = sorted(_display_rel_filename(k) for k in (curr_keys - prev_keys))
+                    removed = sorted(_display_rel_filename(k) for k in (prev_keys - curr_keys))
+                    modified: list[str] = []
+                    unchanged = 0
+                    for k in sorted(curr_keys & prev_keys):
+                        if curr_cmp[k] == prev_cmp[k]:
+                            unchanged += 1
+                        else:
+                            modified.append(_display_rel_filename(k))
+
+                    vi.added_files = added
+                    vi.modified_files = modified
+                    vi.removed_files = removed
+                    vi.unchanged_count = unchanged
+                    vi.has_diff = True
+
+            versions.extend(target_versions)
 
         versions.sort(key=lambda v: (_version_sort_key(v.version_name), v.target_root), reverse=True)
         return versions
+
+    def has_sibling_version(self, version: VersionInfo) -> bool:
+        """Return True if another configured target drive also holds a backup with the same version name."""
+        safe_name = sanitize_folder_name(version.game_name)
+        primary_norm = os.path.normcase(os.path.abspath(version.version_path))
+        for t_root_str in self.config.backup_targets:
+            t_root = Path(t_root_str)
+            if not _is_target_drive_available(t_root):
+                continue
+            cand = t_root / safe_name / version.version_name
+            if cand.exists() and cand.is_dir():
+                if os.path.normcase(os.path.abspath(str(cand))) != primary_norm:
+                    return True
+        return False
+
+    def delete_version(
+        self,
+        version: VersionInfo,
+        *,
+        game_id: str | None = None,
+        sync_across_targets: bool = False,
+        force_pinned: bool = False,
+    ) -> tuple[bool, int, str]:
+        """Safely delete a backup version (optionally across sibling targets) under BackupLock."""
+        try:
+            with BackupLock(self.state_store.data_dir):
+                return self._delete_version_locked(
+                    version,
+                    game_id=game_id,
+                    sync_across_targets=sync_across_targets,
+                    force_pinned=force_pinned,
+                )
+        except BackupLockError as exc:
+            return False, 0, str(exc)
+
+    def _delete_version_locked(
+        self,
+        version: VersionInfo,
+        *,
+        game_id: str | None = None,
+        sync_across_targets: bool = False,
+        force_pinned: bool = False,
+    ) -> tuple[bool, int, str]:
+        primary_dir = Path(version.version_path)
+        targets_to_delete: list[tuple[str, Path]] = []
+        seen_norms: set[str] = set()
+
+        def _collect(t_root_str: str, vdir: Path) -> None:
+            if not vdir.exists() or not vdir.is_dir():
+                return
+            if not (VERSION_DIR_RE.match(vdir.name) or (vdir / META_FILENAME).exists()):
+                return
+            norm = os.path.normcase(os.path.abspath(str(vdir)))
+            if norm not in seen_norms:
+                seen_norms.add(norm)
+                targets_to_delete.append((t_root_str, vdir))
+
+        _collect(version.target_root, primary_dir)
+        if sync_across_targets:
+            safe_name = sanitize_folder_name(version.game_name)
+            for t_root_str in self.config.backup_targets:
+                t_root = Path(t_root_str)
+                if _is_target_drive_available(t_root):
+                    _collect(t_root_str, t_root / safe_name / version.version_name)
+
+        if not targets_to_delete:
+            return False, 0, t("err_restore_missing_dir", path=primary_dir)
+
+        if not force_pinned:
+            for _, vdir in targets_to_delete:
+                if _is_version_pinned(vdir):
+                    return False, 0, t("err_delete_pinned_version")
+
+        resolved_game_id = game_id
+        if not resolved_game_id:
+            meta0 = _read_version_meta(primary_dir)
+            if meta0.get("game_id"):
+                resolved_game_id = str(meta0["game_id"])
+            else:
+                matched = next((g for g in self.config.games if g.name == version.game_name), None)
+                if matched:
+                    resolved_game_id = matched.id
+
+        deleted_count = 0
+        self.state_store.reload()
+        for t_root_str, vdir in targets_to_delete:
+            game_dir = vdir.parent
+            try:
+                remove_tree_safe(vdir)
+                deleted_count += 1
+                self.logger.info("[%s] Backup version deleted: %s", version.game_name, vdir)
+            except OSError as exc:
+                return False, deleted_count, t("err_delete_version_failed", err=exc)
+
+            if resolved_game_id:
+                remaining = _list_version_dirs(game_dir)
+                replacement: dict[str, Any] | None = None
+                if remaining:
+                    newest = remaining[0]
+                    n_meta = _read_version_meta(newest)
+                    fc = int(n_meta.get("file_count") or 0)
+                    tb = int(n_meta.get("total_bytes") or 0)
+                    if fc == 0 and tb == 0:
+                        fc, tb = _dir_size_and_count(newest)
+                    replacement = {
+                        "target_root": t_root_str,
+                        "last_hash": str(n_meta.get("content_hash") or ""),
+                        "last_version_name": newest.name,
+                        "last_version_path": str(newest),
+                        "last_backup_at": str(n_meta.get("created_at") or newest.name),
+                        "file_count": fc,
+                        "total_bytes": tb,
+                    }
+                self.state_store.sync_target_state_after_delete(
+                    resolved_game_id,
+                    t_root_str,
+                    str(vdir),
+                    replacement=replacement,
+                )
+
+        self.state_store.save()
+        return True, deleted_count, t("msg_version_deleted", ver=version.version_name, count=deleted_count)
 
     def count_versions_per_target(self, game: GameEntry) -> dict[str, int]:
         """Return number of stored versions for `game` on each configured target."""
@@ -969,14 +1189,18 @@ class BackupEngine:
         *,
         create_safety_backup: bool = True,
         clean_restore: bool = False,
+        adapt_paths: bool = True,
+        roots_override: dict[str, Path] | None = None,
     ) -> RestoreResult:
-        """Restore a backup version back to its original save path(s)."""
+        """Restore a backup version back to its original (or PC-adapted portable) save path(s)."""
         try:
             with BackupLock(self.state_store.data_dir):
                 return self._restore_version_locked(
                     version,
                     create_safety_backup=create_safety_backup,
                     clean_restore=clean_restore,
+                    adapt_paths=adapt_paths,
+                    roots_override=roots_override,
                 )
         except BackupLockError as exc:
             return RestoreResult(success=False, message=str(exc))
@@ -987,6 +1211,8 @@ class BackupEngine:
         *,
         create_safety_backup: bool = True,
         clean_restore: bool = False,
+        adapt_paths: bool = True,
+        roots_override: dict[str, Path] | None = None,
     ) -> RestoreResult:
         ver_dir = Path(version.version_path)
         if not ver_dir.exists():
@@ -1002,14 +1228,25 @@ class BackupEngine:
                 message=t("err_restore_no_meta"),
             )
 
+        resolved_entries = resolve_restore_mappings(
+            version,
+            adapt_paths=adapt_paths,
+            roots_override=roots_override,
+        )
+        for _, target_path, _ in resolved_entries:
+            if paths_overlap(target_path, ver_dir):
+                return RestoreResult(
+                    success=False,
+                    message=t("err_paths_overlap", target=str(target_path)),
+                )
+
         safety_path_str: str | None = None
         if create_safety_backup:
             ts = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
             safety_dir = _pick_unique_child_dir(ver_dir.parent, f"{PRE_RESTORE_PREFIX}{ts}")
             try:
                 copied_any = False
-                for entry in mappings:
-                    orig_path = Path(entry["source"])
+                for entry, orig_path, _ in resolved_entries:
                     subdir = entry["subdir"]
                     if not orig_path.exists():
                         continue
@@ -1050,8 +1287,7 @@ class BackupEngine:
         restored_files = 0
         restored_paths: list[str] = []
         try:
-            for entry in mappings:
-                orig_path = Path(entry["source"])
+            for entry, orig_path, _ in resolved_entries:
                 subdir = entry["subdir"]
                 is_file = bool(entry.get("is_file", False))
                 backup_sub = ver_dir / subdir

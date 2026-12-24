@@ -95,6 +95,10 @@ def test_state_store_per_target(tmp_path: Path):
     assert rec is not None
     assert rec["last_hash"] == "abc123"
     assert reloaded.get_target_state("g1", r"D:\Backups") is None
+    ts, sz, fc = reloaded.get_game_last_stats("g1")
+    assert ts == "2026-12-24T10:00:00"
+    assert sz == 1024
+    assert fc == 3
 
 
 def test_backup_lock_prevents_concurrent_acquisition(tmp_path: Path):

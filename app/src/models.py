@@ -189,6 +189,12 @@ class VersionInfo:
     source_mappings: list[dict[str, str]] = field(default_factory=list)
     pinned: bool = False
     note: str = ""
+    added_files: list[str] = field(default_factory=list)
+    modified_files: list[str] = field(default_factory=list)
+    removed_files: list[str] = field(default_factory=list)
+    unchanged_count: int = 0
+    is_initial: bool = False
+    has_diff: bool = False
 
 
 @dataclass

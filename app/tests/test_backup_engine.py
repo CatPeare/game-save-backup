@@ -417,3 +417,114 @@ def test_pinned_version_survives_pruning_and_syncs_notes(tmp_path: Path):
     assert len(pinned_vers) == 1
     assert pinned_vers[0].note == "Before Final Boss"
     assert (Path(pinned_vers[0].version_path) / "BossGame" / "hero.sav").read_bytes() == b"before_final_boss"
+
+
+def test_version_change_diffs_and_safe_single_version_delete(tmp_path: Path):
+    cfg, state, engine, target_c, target_d = _make_engine(tmp_path)
+    src_dir = tmp_path / "Orig" / "DiffGame"
+    src_dir.mkdir(parents=True)
+    (src_dir / "a.sav").write_bytes(b"a_v1")
+    (src_dir / "b.sav").write_bytes(b"b_static")
+
+    game = GameEntry(name="DiffGame", source_paths=[str(src_dir)])
+    cfg.games.append(game)
+
+    # v1: initial
+    engine.backup_game(game)
+    # v2: modify a.sav, add c.sav, keep b.sav unchanged
+    (src_dir / "a.sav").write_bytes(b"a_v2_modified")
+    (src_dir / "c.sav").write_bytes(b"c_new")
+    engine.backup_game(game)
+    # v3: remove b.sav
+    (src_dir / "b.sav").unlink()
+    engine.backup_game(game)
+
+    c_vers = [v for v in engine.list_versions(game, include_diffs=True) if v.target_root == str(target_c)]
+    assert len(c_vers) == 3
+    v3, v2, v1 = c_vers[0], c_vers[1], c_vers[2]
+
+    assert v1.is_initial is True
+    assert v2.added_files == ["c.sav"]
+    assert v2.modified_files == ["a.sav"]
+    assert v2.removed_files == []
+    assert v2.unchanged_count == 1
+    assert v3.removed_files == ["b.sav"]
+    assert v3.unchanged_count == 2
+
+    # Pin v1 -> deleting pinned version must be blocked
+    engine.update_version_metadata(v1.version_path, pinned=True, sync_across_targets=True, game_name=game.name)
+    ok_pin_del, _, _ = engine.delete_version(v1, game_id=game.id, sync_across_targets=True)
+    assert ok_pin_del is False
+
+    # Delete v3 across both C: and D: -> state falls back cleanly to v2 and remaining versions stay intact
+    assert engine.has_sibling_version(v3) is True
+    ok_del, cnt_del, _ = engine.delete_version(v3, game_id=game.id, sync_across_targets=True)
+    assert ok_del is True
+    assert cnt_del == 2
+    assert len([v for v in engine.list_versions(game) if v.target_root == str(target_c)]) == 2
+    assert len([v for v in engine.list_versions(game) if v.target_root == str(target_d)]) == 2
+    assert state.get_target_state(game.id, str(target_c))["last_version_name"] == v2.version_name
+    assert (Path(v2.version_path) / "DiffGame" / "b.sav").read_bytes() == b"b_static"
+
+
+def test_portable_restore_adapts_modern_and_legacy_paths_for_new_pc(tmp_path: Path):
+    import json
+
+    cfg, state, engine, target_c, _ = _make_engine(tmp_path)
+    src_dir = tmp_path / "OldPC" / "Users" / "Alice" / "AppData" / "Roaming" / "EldenRing"
+    src_dir.mkdir(parents=True)
+    (src_dir / "ER0000.sl2").write_bytes(b"alice_tarnished_save")
+
+    game = GameEntry(name="Elden Ring", source_paths=[str(src_dir)])
+    cfg.games.append(game)
+    res = engine.backup_game(game)
+    assert res.any_backed_up is True
+
+    # Rewrite backup meta to simulate a modern portable backup from Alice -> restoring on Bob's PC
+    ver = [v for v in engine.list_versions(game) if v.target_root == str(target_c)][0]
+    meta_path = Path(ver.version_path) / META_FILENAME
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    meta["source_mappings"][0]["source"] = r"C:\Users\Alice\AppData\Roaming\EldenRing"
+    meta["source_mappings"][0]["portable_source"] = r"%APPDATA%\EldenRing"
+    meta_path.write_text(json.dumps(meta), encoding="utf-8")
+
+    bob_roots = {
+        "%USERPROFILE%": tmp_path / "NewPC" / "Users" / "Bob",
+        "%DOCUMENTS%": tmp_path / "NewPC" / "Users" / "Bob" / "OneDrive" / "Documents",
+        "%SAVEDGAMES%": tmp_path / "NewPC" / "Users" / "Bob" / "Saved Games",
+        "%APPDATA%": tmp_path / "NewPC" / "Users" / "Bob" / "AppData" / "Roaming",
+        "%LOCALAPPDATA%": tmp_path / "NewPC" / "Users" / "Bob" / "AppData" / "Local",
+        "%LOCALLOW%": tmp_path / "NewPC" / "Users" / "Bob" / "AppData" / "LocalLow",
+    }
+
+    ver_modern = [v for v in engine.list_versions(game) if v.target_root == str(target_c)][0]
+    r_modern = engine.restore_version(
+        ver_modern,
+        create_safety_backup=False,
+        adapt_paths=True,
+        roots_override=bob_roots,
+    )
+    assert r_modern.success is True
+    bob_elden = bob_roots["%APPDATA%"] / "EldenRing" / "ER0000.sl2"
+    assert bob_elden.exists()
+    assert bob_elden.read_bytes() == b"alice_tarnished_save"
+
+    # Also test LEGACY backup (no portable_source key, only C:\Users\Alice\Documents\My Games\Terraria)
+    meta["source_mappings"][0] = {
+        "source": r"C:\Users\Alice\Documents\My Games\Terraria",
+        "subdir": "EldenRing",
+        "is_file": False,
+    }
+    meta_path.write_text(json.dumps(meta), encoding="utf-8")
+
+    ver_legacy = [v for v in engine.list_versions(game) if v.target_root == str(target_c)][0]
+    r_legacy = engine.restore_version(
+        ver_legacy,
+        create_safety_backup=False,
+        adapt_paths=True,
+        roots_override=bob_roots,
+    )
+    assert r_legacy.success is True
+    bob_terraria = bob_roots["%DOCUMENTS%"] / "My Games" / "Terraria" / "ER0000.sl2"
+    assert bob_terraria.exists()
+    assert bob_terraria.read_bytes() == b"alice_tarnished_save"

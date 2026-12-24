@@ -307,6 +307,56 @@ class StateStore:
         ]
         return max(timestamps) if timestamps else None
 
+    def get_game_last_stats(self, game_id: str) -> tuple[str | None, int | None, int | None]:
+        """Return (latest_backup_iso, total_bytes, file_count) from cached state with 0 disk I/O."""
+        game_rec = self._data.get("games", {}).get(game_id)
+        if not isinstance(game_rec, dict):
+            return None, None, None
+        best_ts: str | None = None
+        best_bytes: int | None = None
+        best_files: int | None = None
+        for rec in game_rec.get("targets", {}).values():
+            if not isinstance(rec, dict):
+                continue
+            ts = str(rec.get("last_backup_at") or "")
+            if ts and (best_ts is None or ts > best_ts):
+                best_ts = ts
+                if rec.get("total_bytes") is not None:
+                    best_bytes = int(rec["total_bytes"])
+                if rec.get("file_count") is not None:
+                    best_files = int(rec["file_count"])
+        return best_ts, best_bytes, best_files
+
+    def sync_target_state_after_delete(
+        self,
+        game_id: str,
+        target_root: str,
+        deleted_version_path: str,
+        replacement: dict[str, Any] | None = None,
+    ) -> None:
+        """Update or clear target state if the deleted version was the latest tracked version."""
+        game_rec = self._data.get("games", {}).get(game_id)
+        if not isinstance(game_rec, dict):
+            return
+        targets = game_rec.get("targets", {})
+        key = normalize_target_key(target_root)
+        entry = targets.get(key)
+        if not isinstance(entry, dict):
+            return
+        stored_path = str(entry.get("last_version_path") or "")
+        if not stored_path:
+            return
+        if os.path.normcase(os.path.normpath(stored_path)) != os.path.normcase(
+            os.path.normpath(deleted_version_path)
+        ):
+            return
+        if replacement is not None:
+            targets[key] = replacement
+        else:
+            del targets[key]
+            game_rec.pop("last_stat_sig", None)
+            game_rec.pop("last_content_hash", None)
+
     def remove_game(self, game_id: str) -> None:
         games = self._data.get("games", {})
         if game_id in games:
@@ -475,6 +525,81 @@ def expand_portable_path(portable_path: str, roots_override: dict[str, Path] | N
             return os.path.normpath(str(candidate))
 
     return os.path.normpath(os.path.expandvars(os.path.expanduser(normalized_sep)))
+
+
+_WIN_USER_PROFILE_RE = re.compile(r"^[A-Za-z]:\\Users\\([^\\]+)(?:\\(.*))?$", re.IGNORECASE)
+_STEAM_USERDATA_RE = re.compile(r"^.+\\Steam\\(userdata\\.+)$", re.IGNORECASE)
+
+
+def resolve_restore_target_path(
+    mapping_entry: dict[str, Any],
+    *,
+    adapt_paths: bool = True,
+    roots_override: dict[str, Path] | None = None,
+) -> tuple[Path, bool]:
+    """Resolve the local restore destination for a backup mapping, adapting across Windows users/PCs.
+
+    Returns `(resolved_path, was_adapted)`.
+    Handles both modern backups (`portable_source` token stored in `_backup_meta.json`) and
+    legacy backups (only absolute `source` path like `C:\\Users\\OldUser\\...` stored).
+    """
+    raw_source = str(mapping_entry.get("source") or "").strip()
+    orig_path = Path(os.path.normpath(raw_source)) if raw_source else Path(".")
+    if not adapt_paths:
+        return orig_path, False
+
+    roots = roots_override if roots_override is not None else get_default_portable_roots()
+
+    # 1. Explicit portable template recorded in _backup_meta.json
+    portable_src = str(mapping_entry.get("portable_source") or "").strip()
+    if portable_src and portable_src.startswith("%") and "%" in portable_src[1:]:
+        expanded = Path(expand_portable_path(portable_src, roots_override=roots))
+        was_adapted = os.path.normcase(os.path.normpath(str(expanded))) != os.path.normcase(
+            os.path.normpath(str(orig_path))
+        )
+        return expanded, was_adapted
+
+    # 2. Legacy backup fallback: detect C:\Users\<OldUser>\... when username differs from current PC
+    norm_raw = raw_source.replace("/", "\\")
+    m_user = _WIN_USER_PROFILE_RE.match(norm_raw)
+    if m_user:
+        old_user = m_user.group(1)
+        rest = (m_user.group(2) or "").lstrip("\\")
+        cur_home = Path(os.path.normpath(str(roots.get("%USERPROFILE%", Path.home()))))
+        if old_user.lower() != cur_home.name.lower():
+            rest_low = rest.lower()
+            adapted: Path | None = None
+            prefix_map = (
+                ("onedrive\\documents\\", "%DOCUMENTS%"),
+                ("onedrive\\belgeler\\", "%DOCUMENTS%"),
+                ("documents\\", "%DOCUMENTS%"),
+                ("belgeler\\", "%DOCUMENTS%"),
+                ("saved games\\", "%SAVEDGAMES%"),
+                ("appdata\\locallow\\", "%LOCALLOW%"),
+                ("appdata\\local\\", "%LOCALAPPDATA%"),
+                ("appdata\\roaming\\", "%APPDATA%"),
+            )
+            for prefix, tok in prefix_map:
+                if rest_low.startswith(prefix) and tok in roots:
+                    adapted = Path(os.path.normpath(str(roots[tok]))) / rest[len(prefix) :]
+                    break
+                if rest_low == prefix.rstrip("\\") and tok in roots:
+                    adapted = Path(os.path.normpath(str(roots[tok])))
+                    break
+            if adapted is None:
+                adapted = (cur_home / rest) if rest else cur_home
+            adapted = Path(os.path.normpath(str(adapted)))
+            was_adapted = os.path.normcase(str(adapted)) != os.path.normcase(os.path.normpath(str(orig_path)))
+            return adapted, was_adapted
+
+    # 3. Legacy Steam userdata path moved to a different Steam install root or Steam user
+    m_steam = _STEAM_USERDATA_RE.match(norm_raw)
+    if m_steam and "%STEAM%" in roots and not orig_path.exists():
+        adapted = Path(expand_portable_path(f"%STEAM%\\{m_steam.group(1)}", roots_override=roots))
+        was_adapted = os.path.normcase(str(adapted)) != os.path.normcase(os.path.normpath(str(orig_path)))
+        return adapted, was_adapted
+
+    return orig_path, False
 
 
 def _adapt_steam_userdata_id(steam_root: Path, candidate: Path) -> Path:

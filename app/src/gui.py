@@ -15,7 +15,7 @@ from typing import Callable
 import customtkinter as ctk
 
 from . import __app_name__, __version__
-from .backup_engine import BackupEngine, paths_overlap
+from .backup_engine import BackupEngine, paths_overlap, resolve_restore_mappings
 from .config import (
     BackupLockError,
     ConfigManager,
@@ -689,23 +689,106 @@ class VersionNoteDialog(ctk.CTkToplevel):
         self.on_save(pinned, note)
 
 
-class RestoreConfirmDialog(ctk.CTkToplevel):
-    """Confirmation modal allowing the user to pick overwrite vs clean restore."""
+class DeleteVersionDialog(ctk.CTkToplevel):
+    """Confirmation modal to delete a backup version from one target or all target drives."""
 
     def __init__(
         self,
         parent: "SaveGuardApp",
         version: VersionInfo,
+        *,
+        has_sibling: bool,
         on_confirm: Callable[[bool], None],
+    ) -> None:
+        super().__init__(parent)
+        self.on_confirm = on_confirm
+
+        self.title(t("delete_ver_title"))
+        self.geometry("560x245")
+        self.minsize(490, 225)
+        self.configure(fg_color=COLOR_BG)
+        self.transient(parent)
+        self.grab_set()
+
+        container = ctk.CTkFrame(self, fg_color="transparent")
+        container.pack(fill="both", expand=True, padx=22, pady=18)
+
+        ctk.CTkLabel(
+            container,
+            text=t("delete_ver_hdr", ver=version.version_name),
+            font=ctk.CTkFont(size=17, weight="bold"),
+            text_color=COLOR_TEXT,
+        ).pack(anchor="w", pady=(0, 8))
+
+        ctk.CTkLabel(
+            container,
+            text=t("delete_ver_body", game=version.game_name, path=version.version_path),
+            justify="left",
+            anchor="w",
+            wraplength=510,
+            font=parent._f12,
+            text_color=COLOR_MUTED,
+        ).pack(fill="x", pady=(0, 16))
+
+        footer = ctk.CTkFrame(container, fg_color="transparent")
+        footer.pack(fill="x", side="bottom")
+        ctk.CTkButton(
+            footer,
+            text=t("btn_cancel"),
+            width=92,
+            height=34,
+            fg_color=COLOR_NEUTRAL_BTN,
+            hover_color=COLOR_NEUTRAL_HOVER,
+            text_color=COLOR_TEXT,
+            command=self.destroy,
+        ).pack(side="right", padx=(8, 0))
+
+        if has_sibling:
+            ctk.CTkButton(
+                footer,
+                text=t("btn_delete_all_drives"),
+                width=155,
+                height=34,
+                fg_color=COLOR_DANGER,
+                hover_color=COLOR_DANGER_HOVER,
+                font=parent._f12b,
+                command=lambda: self._finish(sync_all=True),
+            ).pack(side="right", padx=(8, 0))
+
+        ctk.CTkButton(
+            footer,
+            text=t("btn_delete_this_copy"),
+            width=155,
+            height=34,
+            fg_color=COLOR_AMBER if has_sibling else COLOR_DANGER,
+            hover_color=COLOR_AMBER_HOVER if has_sibling else COLOR_DANGER_HOVER,
+            font=parent._f12b,
+            command=lambda: self._finish(sync_all=False),
+        ).pack(side="right")
+
+    def _finish(self, sync_all: bool) -> None:
+        self.destroy()
+        self.on_confirm(sync_all)
+
+
+class RestoreConfirmDialog(ctk.CTkToplevel):
+    """Confirmation modal allowing overwrite vs clean restore and portable cross-PC path adaptation."""
+
+    def __init__(
+        self,
+        parent: "SaveGuardApp",
+        version: VersionInfo,
+        on_confirm: Callable[[bool, bool], None],
     ) -> None:
         super().__init__(parent)
         self.version = version
         self.on_confirm = on_confirm
         self.mode_var = tk.StringVar(value="merge")
+        self.adapt_var = tk.BooleanVar(value=True)
 
         self.title(t("restore_dialog_title"))
-        self.geometry("600x400")
-        self.minsize(530, 360)
+        self.geometry("630x445")
+        self.minsize(560, 400)
         self.configure(fg_color=COLOR_BG)
         self.transient(parent)
         self.grab_set()
@@ -720,21 +803,26 @@ class RestoreConfirmDialog(ctk.CTkToplevel):
             text_color=COLOR_TEXT,
         ).pack(anchor="w", pady=(0, 8))
 
-        targets_txt = "\n".join(f"• {m.get('source', '')}" for m in version.source_mappings)
-        ctk.CTkLabel(
+        self.info_label = ctk.CTkLabel(
             container,
-            text=t(
-                "restore_dialog_info",
-                ver=version.version_name,
-                files=version.file_count,
-                size=format_bytes(version.total_bytes),
-                targets=targets_txt,
-            ),
+            text="",
             justify="left",
             anchor="w",
+            wraplength=580,
             font=parent._f12,
             text_color=COLOR_MUTED,
-        ).pack(fill="x", pady=(0, 12))
+        )
+        self.info_label.pack(fill="x", pady=(0, 8))
+
+        ctk.CTkCheckBox(
+            container,
+            text=t("cb_adapt_restore_paths"),
+            variable=self.adapt_var,
+            font=parent._f12,
+            command=self._refresh_target_preview,
+        ).pack(anchor="w", pady=(0, 10))
+
+        self._refresh_target_preview()
 
         mode_card = ctk.CTkFrame(
             container,
@@ -773,7 +861,7 @@ class RestoreConfirmDialog(ctk.CTkToplevel):
             text=t("restore_safety_note"),
             justify="left",
             anchor="w",
-            wraplength=540,
+            wraplength=580,
             font=parent._f11,
             text_color=COLOR_PRIMARY,
         ).pack(fill="x", pady=(0, 16))
@@ -801,10 +889,27 @@ class RestoreConfirmDialog(ctk.CTkToplevel):
             command=self._confirm,
         ).pack(side="right")
 
+    def _refresh_target_preview(self) -> None:
+        resolved = resolve_restore_mappings(self.version, adapt_paths=bool(self.adapt_var.get()))
+        lines: list[str] = []
+        for _, target_path, was_adapted in resolved:
+            tag = t("restore_adapted_tag") if was_adapted else ""
+            lines.append(f"• {target_path}{tag}")
+        self.info_label.configure(
+            text=t(
+                "restore_dialog_info",
+                ver=self.version.version_name,
+                files=self.version.file_count,
+                size=format_bytes(self.version.total_bytes),
+                targets="\n".join(lines),
+            )
+        )
+
     def _confirm(self) -> None:
         clean = self.mode_var.get() == "clean"
+        adapt = bool(self.adapt_var.get())
         self.destroy()
-        self.on_confirm(clean)
+        self.on_confirm(clean, adapt)
 
 
 class SaveGuardApp(ctk.CTk):
@@ -1189,7 +1294,23 @@ class SaveGuardApp(ctk.CTk):
             games_filter,
             variable=self.games_filter_var,
             values=list(self._games_filter_map.keys()),
-            width=105,
+            width=102,
+            height=30,
+            command=lambda _v: self._reset_games_page_and_render(),
+        ).pack(side="left", padx=(0, 8))
+
+        self._games_sort_map = {
+            t("sort_recent"): "recent",
+            t("sort_name"): "name",
+            t("sort_size"): "size",
+            t("sort_added"): "added",
+        }
+        self.games_sort_var = tk.StringVar(value=t("sort_recent"))
+        ctk.CTkOptionMenu(
+            games_filter,
+            variable=self.games_sort_var,
+            values=list(self._games_sort_map.keys()),
+            width=142,
             height=30,
             command=lambda _v: self._reset_games_page_and_render(),
         ).pack(side="left")
@@ -1663,6 +1784,7 @@ class SaveGuardApp(ctk.CTk):
     def _get_visible_games(self) -> list[GameEntry]:
         q = self.games_search_entry.get().strip().lower()
         mode = self._games_filter_map.get(self.games_filter_var.get(), "all")
+        sort_by = self._games_sort_map.get(self.games_sort_var.get(), "recent")
         visible: list[GameEntry] = []
         for g in self.config.games:
             if mode == "active" and not g.enabled:
@@ -1672,6 +1794,15 @@ class SaveGuardApp(ctk.CTk):
             if q and (q not in g.name.lower() and not any(q in sp.lower() for sp in g.source_paths)):
                 continue
             visible.append(g)
+
+        if sort_by == "name":
+            visible.sort(key=lambda g: g.name.lower())
+        elif sort_by == "recent":
+            stats_cache = {g.id: self.state_store.get_game_last_stats(g.id)[0] or "" for g in visible}
+            visible.sort(key=lambda g: (stats_cache[g.id] != "", stats_cache[g.id]), reverse=True)
+        elif sort_by == "size":
+            size_cache = {g.id: self.state_store.get_game_last_stats(g.id)[1] or 0 for g in visible}
+            visible.sort(key=lambda g: (-size_cache[g.id], g.name.lower()))
         return visible
 
     def _hide_all_game_slots(self) -> None:
@@ -1735,11 +1866,14 @@ class SaveGuardApp(ctk.CTk):
             badge_txt, badge_col = self._format_version_badge(self._game_version_counts.get(game.id))
             slot.badge_lbl.configure(text=badge_txt, text_color=badge_col)
 
-            last_bk = _short_iso(self.state_store.get_game_last_backup(game.id))
+            last_iso, last_bytes, last_files = self.state_store.get_game_last_stats(game.id)
+            last_bk = _short_iso(last_iso)
             paths_preview = " ; ".join(game.source_paths)
             if len(paths_preview) > 92:
                 paths_preview = paths_preview[:89] + "..."
             sub_text = f"{t('card_source', paths=paths_preview)}\n{t('card_last_backup', time=last_bk)}"
+            if last_bytes is not None and last_files is not None:
+                sub_text += t("card_size_info", size=format_bytes(last_bytes), files=last_files)
             if game.notes:
                 sub_text += t("card_note", note=game.notes)
             slot.sub_lbl.configure(text=sub_text)
@@ -2789,6 +2923,32 @@ class SaveGuardApp(ctk.CTk):
                 self.history_game_var.set(names[0])
         self._render_history_versions()
 
+    @staticmethod
+    def _format_version_diff(ver: VersionInfo) -> str:
+        if not ver.has_diff:
+            return ""
+        if ver.is_initial:
+            return t("diff_initial", files=ver.file_count)
+        if not ver.added_files and not ver.modified_files and not ver.removed_files:
+            return t("diff_identical", unchanged=ver.unchanged_count)
+        parts: list[str] = []
+        if ver.added_files:
+            parts.append(t("diff_added_n", count=len(ver.added_files)))
+        if ver.modified_files:
+            parts.append(t("diff_modified_n", count=len(ver.modified_files)))
+        if ver.removed_files:
+            parts.append(t("diff_removed_n", count=len(ver.removed_files)))
+        if ver.unchanged_count > 0:
+            parts.append(t("diff_unchanged_n", count=ver.unchanged_count))
+        summary = t("diff_changes", parts=", ".join(parts))
+        changed_names = ver.added_files + ver.modified_files + ver.removed_files
+        if changed_names:
+            preview = ", ".join(changed_names[:2])
+            if len(changed_names) > 2:
+                preview += f", +{len(changed_names) - 2}"
+            summary += f"  ({preview})"
+        return summary
+
     def _render_history_versions(self) -> None:
         if not self._busy_restore:
             self.history_status_label.configure(text="")
@@ -2806,7 +2966,7 @@ class SaveGuardApp(ctk.CTk):
             return
 
         engine = BackupEngine(self.config, self.state_store, logger=self.logger)
-        versions = engine.list_versions(game)
+        versions = engine.list_versions(game, include_diffs=True)
 
         if not versions:
             ctk.CTkLabel(
@@ -2858,21 +3018,26 @@ class SaveGuardApp(ctk.CTk):
                 anchor="w",
                 font=self._f14b,
                 text_color=COLOR_AMBER if ver.pinned else COLOR_TEXT,
-            ).grid(row=0, column=1, sticky="ew", pady=(10, 2))
+            ).grid(row=0, column=1, sticky="ew", pady=(9, 2))
 
             short_hash = ver.content_hash[:10] if ver.content_hash else "—"
+            sub_txt = t("history_ver_sub", path=ver.version_path, hash=short_hash)
+            diff_line = self._format_version_diff(ver)
+            if diff_line:
+                sub_txt = f"{diff_line}\n{sub_txt}"
             ctk.CTkLabel(
                 card,
-                text=t("history_ver_sub", path=ver.version_path, hash=short_hash),
+                text=sub_txt,
+                justify="left",
                 anchor="w",
                 font=self._f11,
                 text_color=COLOR_MUTED,
-            ).grid(row=1, column=1, sticky="ew", pady=(0, 10))
+            ).grid(row=1, column=1, sticky="ew", pady=(0, 9))
 
             ctk.CTkButton(
                 card,
                 text=t("btn_unpin") if ver.pinned else t("btn_pin"),
-                width=82,
+                width=78,
                 height=30,
                 fg_color=COLOR_PRIMARY if ver.pinned else COLOR_NEUTRAL_BTN,
                 hover_color=COLOR_PRIMARY_HOVER if ver.pinned else COLOR_NEUTRAL_HOVER,
@@ -2884,7 +3049,7 @@ class SaveGuardApp(ctk.CTk):
             ctk.CTkButton(
                 card,
                 text=t("btn_note"),
-                width=64,
+                width=58,
                 height=30,
                 fg_color=COLOR_NEUTRAL_BTN,
                 hover_color=COLOR_NEUTRAL_HOVER,
@@ -2895,8 +3060,8 @@ class SaveGuardApp(ctk.CTk):
 
             ctk.CTkButton(
                 card,
-                text=t("btn_open_folder"),
-                width=92,
+                text=t("btn_open"),
+                width=54,
                 height=30,
                 fg_color=COLOR_NEUTRAL_BTN,
                 hover_color=COLOR_NEUTRAL_HOVER,
@@ -2908,13 +3073,54 @@ class SaveGuardApp(ctk.CTk):
             ctk.CTkButton(
                 card,
                 text=t("btn_restore"),
-                width=92,
+                width=86,
                 height=30,
                 fg_color=COLOR_AMBER,
                 hover_color=COLOR_AMBER_HOVER,
                 font=self._f12b,
                 command=lambda v=ver: self._restore_version_prompt(v),
-            ).grid(row=0, column=5, rowspan=2, padx=(3, 12), pady=10)
+            ).grid(row=0, column=5, rowspan=2, padx=3, pady=10)
+
+            ctk.CTkButton(
+                card,
+                text=t("btn_delete"),
+                width=54,
+                height=30,
+                fg_color=COLOR_DANGER,
+                hover_color=COLOR_DANGER_HOVER,
+                font=self._f12,
+                command=lambda v=ver: self._delete_version_prompt(v),
+            ).grid(row=0, column=6, rowspan=2, padx=(3, 12), pady=10)
+
+        self.after_idle(self.history_list_frame.refresh_scrollregion)
+
+    def _delete_version_prompt(self, version: VersionInfo) -> None:
+        if self._busy_restore or self._busy_backup:
+            messagebox.showinfo(t("busy_title"), t("busy_body"), parent=self)
+            return
+        if version.pinned:
+            messagebox.showwarning(t("delete_ver_title"), t("err_delete_pinned_version"), parent=self)
+            return
+
+        engine = BackupEngine(self.config, self.state_store, logger=self.logger)
+        has_sib = engine.has_sibling_version(version)
+        game = next((g for g in self.config.games if g.name == version.game_name), None)
+        gid = game.id if game else None
+
+        def _do_delete(sync_all: bool) -> None:
+            ok, _cnt, msg = engine.delete_version(
+                version,
+                game_id=gid,
+                sync_across_targets=sync_all,
+            )
+            if ok:
+                self.history_status_label.configure(text=msg, text_color=COLOR_PRIMARY)
+                self._render_history_versions()
+                self._refresh_target_usage_async()
+            else:
+                messagebox.showerror(t("msg_error"), msg, parent=self)
+
+        DeleteVersionDialog(self, version, has_sibling=has_sib, on_confirm=_do_delete)
 
     def _toggle_version_pin(self, version: VersionInfo) -> None:
         engine = BackupEngine(self.config, self.state_store, logger=self.logger)
@@ -2964,10 +3170,20 @@ class SaveGuardApp(ctk.CTk):
         RestoreConfirmDialog(
             self,
             version,
-            on_confirm=lambda clean: self._start_restore(version, clean_restore=clean),
+            on_confirm=lambda clean, adapt: self._start_restore(
+                version,
+                clean_restore=clean,
+                adapt_paths=adapt,
+            ),
         )
 
-    def _start_restore(self, version: VersionInfo, *, clean_restore: bool = False) -> None:
+    def _start_restore(
+        self,
+        version: VersionInfo,
+        *,
+        clean_restore: bool = False,
+        adapt_paths: bool = True,
+    ) -> None:
         self._busy_restore = True
         self.history_status_label.configure(
             text=t("restore_in_progress", game=version.game_name),
@@ -2980,6 +3196,7 @@ class SaveGuardApp(ctk.CTk):
                 version,
                 create_safety_backup=True,
                 clean_restore=clean_restore,
+                adapt_paths=adapt_paths,
             )
             self._safe_ui(lambda: self._on_restore_finished(res))
 
