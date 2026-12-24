@@ -29,6 +29,7 @@ class TaskStatus:
     enabled: bool = False
     task_name: str = DEFAULT_TASK_NAME
     delay_minutes: int | None = None
+    repeat_interval_hours: int = 0
     command: str = ""
     arguments: str = ""
     last_run_time: str | None = None
@@ -74,18 +75,20 @@ def _current_windows_user_id() -> str:
 def build_task_xml(
     *,
     delay_minutes: int = 5,
+    repeat_interval_hours: int = 2,
     python_exe: Path | None = None,
     script_path: Path | None = None,
     working_dir: Path | None = None,
     user_id: str | None = None,
     frozen_exe: Path | None = None,
 ) -> str:
-    """Build a Windows Task Scheduler v1.2 XML definition (runs at logon + delay, no admin required).
+    """Build a Windows Task Scheduler v1.2 XML definition (runs at logon + delay + optional hourly repeat).
 
-    Supports both standard Python execution (`pythonw.exe "run_backup.py" --silent --notify`)
+    Supports both standard Python execution (`pythonw.exe "app\\run_backup.py" --silent --notify`)
     and standalone PyInstaller executable mode (`SaveGuard.exe --backup --silent --notify`).
     """
     delay = max(1, int(delay_minutes))
+    repeat_hours = max(0, int(repeat_interval_hours))
     is_frozen = frozen_exe is not None or (
         python_exe is None and script_path is None and getattr(sys, "frozen", False)
     )
@@ -103,16 +106,25 @@ def build_task_xml(
 
     uid = user_id if user_id is not None else _current_windows_user_id()
     user_block = f"<UserId>{xml_escape(uid)}</UserId>" if uid else ""
+    rep_block = ""
+    if repeat_hours > 0:
+        rep_block = (
+            f"<Repetition>\n"
+            f"        <Interval>PT{repeat_hours}H</Interval>\n"
+            f"        <StopAtDurationEnd>false</StopAtDurationEnd>\n"
+            f"      </Repetition>\n      "
+        )
+    desc_repeat = f" and every {repeat_hours} hour(s)" if repeat_hours > 0 else ""
 
     return f"""<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
-    <Description>SaveGuard - Automatically backs up game save files {delay} minute(s) after logon.</Description>
+    <Description>SaveGuard - Automatically backs up game save files {delay} minute(s) after logon{desc_repeat}.</Description>
     <Author>{xml_escape(uid or "SaveGuard")}</Author>
   </RegistrationInfo>
   <Triggers>
     <LogonTrigger>
-      <Enabled>true</Enabled>
+      {rep_block}<Enabled>true</Enabled>
       {user_block}
       <Delay>PT{delay}M</Delay>
     </LogonTrigger>
@@ -170,6 +182,7 @@ def parse_iso_delay_minutes(delay_str: str | None) -> int | None:
 def install_task(
     delay_minutes: int = 5,
     *,
+    repeat_interval_hours: int = 2,
     task_name: str = DEFAULT_TASK_NAME,
     project_root: Path | None = None,
 ) -> tuple[bool, str]:
@@ -177,7 +190,12 @@ def install_task(
     if os.name != "nt":
         return False, t("sched_windows_only")
 
-    xml_text = build_task_xml(delay_minutes=delay_minutes, working_dir=project_root)
+    repeat_hours = max(0, int(repeat_interval_hours))
+    xml_text = build_task_xml(
+        delay_minutes=delay_minutes,
+        repeat_interval_hours=repeat_hours,
+        working_dir=project_root,
+    )
     tmp_file = None
     try:
         with tempfile.NamedTemporaryFile(
@@ -195,6 +213,8 @@ def install_task(
             **_subprocess_kwargs(),
         )
         if proc.returncode == 0:
+            if repeat_hours > 0:
+                return True, t("sched_installed_ok_repeat", delay=delay_minutes, hours=repeat_hours)
             return True, t("sched_installed_ok", delay=delay_minutes)
         detail = (proc.stderr or proc.stdout or "").strip()
         return False, t("sched_create_failed", code=proc.returncode, detail=detail)
@@ -267,11 +287,14 @@ def get_task_status(task_name: str = DEFAULT_TASK_NAME) -> TaskStatus:
         root = ET.fromstring(xml_str)
         enabled_el = root.find(".//t:Settings/t:Enabled", _TASK_NS)
         delay_el = root.find(".//t:Triggers/t:LogonTrigger/t:Delay", _TASK_NS)
+        rep_el = root.find(".//t:Triggers/t:LogonTrigger/t:Repetition/t:Interval", _TASK_NS)
         cmd_el = root.find(".//t:Actions/t:Exec/t:Command", _TASK_NS)
         args_el = root.find(".//t:Actions/t:Exec/t:Arguments", _TASK_NS)
 
         enabled = (enabled_el.text.strip().lower() != "false") if (enabled_el is not None and enabled_el.text) else True
         delay_min = parse_iso_delay_minutes(delay_el.text if delay_el is not None else None)
+        rep_mins = parse_iso_delay_minutes(rep_el.text if rep_el is not None else None)
+        repeat_hours = (rep_mins // 60) if (rep_mins is not None and rep_mins >= 60) else 0
         command = (cmd_el.text or "").strip() if cmd_el is not None else ""
         arguments = (args_el.text or "").strip() if args_el is not None else ""
 
@@ -304,6 +327,7 @@ def get_task_status(task_name: str = DEFAULT_TASK_NAME) -> TaskStatus:
             enabled=enabled,
             task_name=task_name,
             delay_minutes=delay_min,
+            repeat_interval_hours=repeat_hours,
             command=command,
             arguments=arguments,
             last_run_time=last_run_time,

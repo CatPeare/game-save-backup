@@ -25,6 +25,7 @@ def test_default_config_values():
     assert cfg.keep_old_versions == 4
     assert cfg.max_versions == 5
     assert cfg.startup_delay_minutes == 5
+    assert cfg.repeat_interval_hours == 2
     assert cfg.ignored_scan_paths == []
     assert cfg.language == "en"
 

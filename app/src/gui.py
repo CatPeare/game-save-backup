@@ -2349,17 +2349,29 @@ class SaveGuardApp(ctk.CTk):
         )
         self.sched_detail_label.pack(anchor="w", padx=16, pady=(0, 10))
 
-        sched_row = ctk.CTkFrame(sched_card, fg_color="transparent")
-        sched_row.pack(fill="x", padx=16, pady=(0, 14))
+        sched_inputs = ctk.CTkFrame(sched_card, fg_color="transparent")
+        sched_inputs.pack(fill="x", padx=16, pady=(0, 8))
 
         ctk.CTkLabel(
-            sched_row,
+            sched_inputs,
             text=t("lbl_delay_minutes"),
             font=self._f12,
             text_color=COLOR_TEXT,
         ).pack(side="left")
-        self.delay_entry = ctk.CTkEntry(sched_row, width=70, height=32)
-        self.delay_entry.pack(side="left", padx=(8, 16))
+        self.delay_entry = ctk.CTkEntry(sched_inputs, width=64, height=32)
+        self.delay_entry.pack(side="left", padx=(8, 20))
+
+        ctk.CTkLabel(
+            sched_inputs,
+            text=t("lbl_repeat_hours"),
+            font=self._f12,
+            text_color=COLOR_TEXT,
+        ).pack(side="left")
+        self.repeat_hours_entry = ctk.CTkEntry(sched_inputs, width=64, height=32)
+        self.repeat_hours_entry.pack(side="left", padx=(8, 0))
+
+        sched_row = ctk.CTkFrame(sched_card, fg_color="transparent")
+        sched_row.pack(fill="x", padx=16, pady=(0, 14))
 
         ctk.CTkButton(
             sched_row,
@@ -2369,7 +2381,7 @@ class SaveGuardApp(ctk.CTk):
             hover_color=COLOR_PRIMARY_HOVER,
             font=self._f12b,
             command=self._install_scheduler_task,
-        ).pack(side="left", padx=4)
+        ).pack(side="left", padx=(0, 6))
 
         ctk.CTkButton(
             sched_row,
@@ -2593,6 +2605,9 @@ class SaveGuardApp(ctk.CTk):
         self.delay_entry.delete(0, "end")
         self.delay_entry.insert(0, str(self.config.startup_delay_minutes))
 
+        self.repeat_hours_entry.delete(0, "end")
+        self.repeat_hours_entry.insert(0, str(self.config.repeat_interval_hours))
+
         self.max_versions_entry.delete(0, "end")
         self.max_versions_entry.insert(0, str(self.config.max_versions))
 
@@ -2763,6 +2778,7 @@ class SaveGuardApp(ctk.CTk):
             total_versions = max(1, int(self.max_versions_entry.get().strip()))
             keep_old = total_versions - 1
             delay_min = max(1, int(self.delay_entry.get().strip()))
+            repeat_hours = max(0, int(self.repeat_hours_entry.get().strip()))
             size_warn = max(1, int(self.size_warn_entry.get().strip()))
             min_free = max(0, int(self.min_free_entry.get().strip()))
         except ValueError:
@@ -2778,6 +2794,7 @@ class SaveGuardApp(ctk.CTk):
         self.config.backup_targets = targets
         self.config.keep_old_versions = keep_old
         self.config.startup_delay_minutes = delay_min
+        self.config.repeat_interval_hours = repeat_hours
         self.config.size_warning_mb = size_warn
         self.config.min_free_space_mb = min_free
         self.config.global_exclude_patterns = excludes
@@ -2789,10 +2806,19 @@ class SaveGuardApp(ctk.CTk):
         self.logger.info("Settings saved.")
 
         extra_msg = ""
-        if self._task_status.installed and self._task_status.delay_minutes != delay_min:
-            ok_sched, sched_msg = install_task(delay_minutes=delay_min)
+        if self._task_status.installed and (
+            self._task_status.delay_minutes != delay_min
+            or self._task_status.repeat_interval_hours != repeat_hours
+        ):
+            ok_sched, sched_msg = install_task(
+                delay_minutes=delay_min,
+                repeat_interval_hours=repeat_hours,
+            )
             if ok_sched:
-                extra_msg = t("settings_sched_synced", delay=delay_min)
+                if repeat_hours > 0:
+                    extra_msg = t("settings_sched_synced_repeat", delay=delay_min, hours=repeat_hours)
+                else:
+                    extra_msg = t("settings_sched_synced", delay=delay_min)
                 self._refresh_task_status_async()
             else:
                 extra_msg = t("settings_sched_sync_fail", msg=sched_msg)
@@ -2815,14 +2841,29 @@ class SaveGuardApp(ctk.CTk):
         st = self._task_status
         if st.installed and st.enabled:
             delay = st.delay_minutes or self.config.startup_delay_minutes
-            self.sidebar_task_label.configure(text=t("sched_active_short", delay=delay), text_color=COLOR_PRIMARY)
-            self.kpi_sched_val.configure(text=t("sched_active_kpi", delay=delay), text_color=COLOR_PRIMARY)
+            rep = st.repeat_interval_hours
             last_txt = t("sched_last_run", time=st.last_run_time) if st.last_run_time else t("sched_next_logon")
+            if rep > 0:
+                self.sidebar_task_label.configure(
+                    text=t("sched_active_short_repeat", delay=delay, hours=rep),
+                    text_color=COLOR_PRIMARY,
+                )
+                self.kpi_sched_val.configure(
+                    text=t("sched_active_kpi_repeat", delay=delay, hours=rep),
+                    text_color=COLOR_PRIMARY,
+                )
+                self.sched_detail_label.configure(
+                    text=t("sched_detail_active_repeat", delay=delay, hours=rep, last=last_txt),
+                    text_color=COLOR_PRIMARY,
+                )
+            else:
+                self.sidebar_task_label.configure(text=t("sched_active_short", delay=delay), text_color=COLOR_PRIMARY)
+                self.kpi_sched_val.configure(text=t("sched_active_kpi", delay=delay), text_color=COLOR_PRIMARY)
+                self.sched_detail_label.configure(
+                    text=t("sched_detail_active", delay=delay, last=last_txt),
+                    text_color=COLOR_PRIMARY,
+                )
             self.kpi_sched_sub.configure(text=last_txt)
-            self.sched_detail_label.configure(
-                text=t("sched_detail_active", delay=delay, last=last_txt),
-                text_color=COLOR_PRIMARY,
-            )
         else:
             self.sidebar_task_label.configure(text=t("sched_inactive_short"), text_color=COLOR_AMBER)
             self.kpi_sched_val.configure(text=t("sched_inactive_short"), text_color=COLOR_AMBER)
@@ -2832,13 +2873,15 @@ class SaveGuardApp(ctk.CTk):
     def _install_scheduler_task(self) -> None:
         try:
             delay = max(1, int(self.delay_entry.get().strip()))
+            repeat_hours = max(0, int(self.repeat_hours_entry.get().strip()))
         except ValueError:
             messagebox.showwarning(t("err_invalid_numbers_title"), t("err_invalid_delay_body"), parent=self)
             return
 
         self.config.startup_delay_minutes = delay
+        self.config.repeat_interval_hours = repeat_hours
         self.config_manager.save(self.config)
-        ok, msg = install_task(delay_minutes=delay)
+        ok, msg = install_task(delay_minutes=delay, repeat_interval_hours=repeat_hours)
         if ok:
             self.logger.info(msg)
             messagebox.showinfo(t("task_installed_title"), msg, parent=self)

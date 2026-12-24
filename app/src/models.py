@@ -68,6 +68,7 @@ class AppConfig:
     backup_targets: list[str] = field(default_factory=lambda: list(DEFAULT_BACKUP_TARGETS))
     keep_old_versions: int = 4  # Latest + 4 older versions = 5 versions total
     startup_delay_minutes: int = 5
+    repeat_interval_hours: int = 2  # 0 = startup only; >=1 = repeat every N hours while PC stays on
     size_warning_mb: int = 500
     min_free_space_mb: int = 500
     global_exclude_patterns: list[str] = field(default_factory=lambda: list(DEFAULT_EXCLUDE_PATTERNS))
@@ -88,6 +89,7 @@ class AppConfig:
             "backup_targets": list(self.backup_targets),
             "keep_old_versions": int(self.keep_old_versions),
             "startup_delay_minutes": int(self.startup_delay_minutes),
+            "repeat_interval_hours": int(self.repeat_interval_hours),
             "size_warning_mb": int(self.size_warning_mb),
             "min_free_space_mb": int(self.min_free_space_mb),
             "global_exclude_patterns": list(self.global_exclude_patterns),
@@ -116,6 +118,7 @@ class AppConfig:
             backup_targets=[str(t).strip() for t in targets if str(t).strip()],
             keep_old_versions=max(0, int(data.get("keep_old_versions", 4))),
             startup_delay_minutes=max(1, int(data.get("startup_delay_minutes", 5))),
+            repeat_interval_hours=max(0, int(data.get("repeat_interval_hours", 2))),
             size_warning_mb=max(1, int(data.get("size_warning_mb", 500))),
             min_free_space_mb=max(0, int(data.get("min_free_space_mb", 500))),
             global_exclude_patterns=[str(p) for p in excludes if str(p).strip()],
