@@ -633,6 +633,24 @@ class SaveGuardApp(ctk.CTk):
         new_code = language_label_to_code(lang_code_or_label)
         if new_code == self.config.language and hasattr(self, "sidebar"):
             return
+        if self._busy_backup or self._busy_scan or self._busy_restore:
+            cur_label = language_code_to_label(self.config.language)
+            if hasattr(self, "sidebar_lang_var"):
+                self.sidebar_lang_var.set(cur_label)
+            if hasattr(self, "settings_lang_var"):
+                self.settings_lang_var.set(cur_label)
+            messagebox.showinfo(t("busy_title"), t("busy_body"), parent=self)
+            return
+
+        for timer_attr in ("_scan_search_after_id", "_games_search_after_id"):
+            tid = getattr(self, timer_attr, None)
+            if tid is not None:
+                try:
+                    self.after_cancel(tid)
+                except tk.TclError:
+                    pass
+                setattr(self, timer_attr, None)
+
         self.config.language = new_code
         set_language(new_code)
         self.config_manager.save(self.config)
