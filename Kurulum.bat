@@ -7,7 +7,7 @@ set "AUTO_MODE=0"
 if /I "%~1"=="--auto" set "AUTO_MODE=1"
 
 echo ============================================================
-echo   SaveGuard - Otomatik Kurulum (Yeni PC Hazirlayici)
+echo   SaveGuard - Tek Tikla Otomatik Kurulum
 echo ============================================================
 echo.
 
@@ -29,11 +29,15 @@ if errorlevel 1 (
 echo [1/3] winget ile Python 3.12 otomatik kuruluyor (lutfen bekleyin)...
 winget install -e --id Python.Python.3.12 --scope user --accept-package-agreements --accept-source-agreements
 if errorlevel 1 (
-    echo.
-    echo HATA: Python kurulumu tamamlanamadi.
-    echo Lutfen https://www.python.org/downloads/windows/ adresinden kurup tekrar deneyin.
-    if "%AUTO_MODE%"=="0" pause
-    exit /b 1
+    echo Kullanici kurulumu basarisiz oldu, standart winget kurulumu deneniyor...
+    winget install -e --id Python.Python.3.12 --accept-package-agreements --accept-source-agreements
+    if errorlevel 1 (
+        echo.
+        echo HATA: Python kurulumu tamamlanamadi.
+        echo Lutfen https://www.python.org/downloads/windows/ adresinden kurup tekrar deneyin.
+        if "%AUTO_MODE%"=="0" pause
+        exit /b 1
+    )
 )
 
 call :FIND_PYTHON
@@ -77,10 +81,11 @@ echo ============================================================
 if "%AUTO_MODE%"=="1" exit /b 0
 
 echo.
+set "MAKE_SHORTCUT=E"
 set /p "MAKE_SHORTCUT=Masaustune SaveGuard kisayolu olusturulsun mu? (E/H) [E]: "
-if /I "%MAKE_SHORTCUT%"=="" set "MAKE_SHORTCUT=E"
-if /I "%MAKE_SHORTCUT%"=="E" (
-    powershell -NoProfile -ExecutionPolicy Bypass -Command "$ws = New-Object -ComObject WScript.Shell; $sc = $ws.CreateShortcut([Environment]::GetFolderPath('Desktop') + '\SaveGuard.lnk'); $sc.TargetPath = '%~dp0SaveGuard.bat'; $sc.WorkingDirectory = '%~dp0'; $sc.Description = 'SaveGuard - Oyun Save Yedekleyici'; $sc.Save()"
+if /I "!MAKE_SHORTCUT!"=="E" (
+    set "SG_DIR=%~dp0"
+    powershell -NoProfile -ExecutionPolicy Bypass -Command "$d = $env:SG_DIR; $ws = New-Object -ComObject WScript.Shell; $sc = $ws.CreateShortcut((Join-Path ([Environment]::GetFolderPath('Desktop')) 'SaveGuard.lnk')); $sc.TargetPath = (Join-Path $d 'SaveGuard.bat'); $sc.WorkingDirectory = $d.TrimEnd('\'); $sc.IconLocation = 'shell32.dll,46'; $sc.Description = 'SaveGuard - Oyun Save Yedekleyici'; $sc.Save()"
     echo Masaustu kisayolu olusturuldu.
 )
 
@@ -93,10 +98,12 @@ exit /b 0
 :FIND_PYTHON
 set "PY_EXE="
 for %%P in (
+    "%LOCALAPPDATA%\Programs\Python\Python314\python.exe"
     "%LOCALAPPDATA%\Programs\Python\Python313\python.exe"
     "%LOCALAPPDATA%\Programs\Python\Python312\python.exe"
     "%LOCALAPPDATA%\Programs\Python\Python311\python.exe"
     "%LOCALAPPDATA%\Programs\Python\Python310\python.exe"
+    "C:\Program Files\Python314\python.exe"
     "C:\Program Files\Python313\python.exe"
     "C:\Program Files\Python312\python.exe"
     "C:\Program Files\Python311\python.exe"
