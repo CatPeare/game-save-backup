@@ -75,6 +75,7 @@ class AppConfig:
     ignored_scan_paths: list[str] = field(default_factory=list)
     show_notifications: bool = True
     silent_when_unchanged: bool = True
+    use_hardlinks: bool = True
     appearance_mode: str = "dark"
     language: str = "en"
     games: list[GameEntry] = field(default_factory=list)
@@ -96,6 +97,7 @@ class AppConfig:
             "ignored_scan_paths": list(self.ignored_scan_paths),
             "show_notifications": bool(self.show_notifications),
             "silent_when_unchanged": bool(self.silent_when_unchanged),
+            "use_hardlinks": bool(self.use_hardlinks),
             "appearance_mode": self.appearance_mode,
             "language": self.language,
             "games": [g.to_dict() for g in self.games],
@@ -125,6 +127,7 @@ class AppConfig:
             ignored_scan_paths=[str(p).strip() for p in ignored_raw if str(p).strip()],
             show_notifications=bool(data.get("show_notifications", True)),
             silent_when_unchanged=bool(data.get("silent_when_unchanged", True)),
+            use_hardlinks=bool(data.get("use_hardlinks", True)),
             appearance_mode=str(data.get("appearance_mode", "dark")),
             language=str(data.get("language", "en")).strip().lower() if str(data.get("language", "en")).strip().lower() in ("en", "tr") else "en",
             games=games,
@@ -142,6 +145,8 @@ class TargetBackupOutcome:
     pruned_versions: list[str] = field(default_factory=list)
     file_count: int = 0
     total_bytes: int = 0
+    hardlinked_count: int = 0
+    copied_bytes: int = 0
     message: str = ""
 
 
@@ -182,6 +187,8 @@ class VersionInfo:
     file_count: int
     total_bytes: int
     source_mappings: list[dict[str, str]] = field(default_factory=list)
+    pinned: bool = False
+    note: str = ""
 
 
 @dataclass

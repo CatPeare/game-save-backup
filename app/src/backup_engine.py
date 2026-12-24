@@ -1,17 +1,21 @@
-"""Core game save backup, version retention, rename migration, and restore engine.
+"""Core game save backup, version retention, hardlink deduplication, pinning, and restore engine.
 
 Guarantees:
 - COPY ONLY: Source save files are never moved or deleted during backup.
+- FAST STAT PRE-CHECK: Skips unchanged games in <1 ms via (path, size, mtime_ns) signature before SHA-256.
+- NTFS HARDLINK DEDUPLICATION: Links verified byte-identical files from previous backup version on same drive.
+- PARALLEL MULTI-DRIVE COPY: Copies to multiple physical targets (e.g. C: and D:) concurrently.
 - CROSS-PROCESS LOCKING: Prevents GUI and Windows Task Scheduler from colliding.
 - ATOMIC STAGING: Backups are copied into `.staging_*` and renamed only after completion.
-- SAFE PRUNING: Older versions beyond `max_versions` (default 5 = latest + 4 old)
-  are deleted ONLY after the new version is safely in place.
+- SAFE PRUNING & PINNING: Older unpinned versions beyond `max_versions` (default 5 = latest + 4 old)
+  are deleted ONLY after the new version is safely in place; pinned versions are never pruned.
 - OVERLAP & SPACE GUARDS: Prevents infinite recursive copy and low-disk partial writes.
 - PER-TARGET CHANGE TRACKING: Recovers missing drives automatically once reconnected.
 """
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 import json
 import logging
@@ -21,18 +25,25 @@ import re
 import shutil
 import stat
 import time
-from typing import Callable
+from typing import Any, Callable
 import uuid
 
 from .config import (
     BackupLock,
     BackupLockError,
     StateStore,
+    atomic_write_json,
     format_bytes,
     sanitize_folder_name,
     win_long_path,
 )
-from .hasher import SourceSnapshot, scan_sources
+from .hasher import (
+    SnapshotFile,
+    SourceSnapshot,
+    compute_file_sha256,
+    compute_snapshot_digest,
+    scan_sources,
+)
 from .i18n import t
 from .models import (
     AppConfig,
@@ -198,6 +209,23 @@ def _list_version_dirs(game_dir: Path) -> list[Path]:
     return versions
 
 
+def _read_version_meta(ver_dir: Path) -> dict[str, Any]:
+    """Safely read `_backup_meta.json` from a version folder."""
+    meta_path = ver_dir / META_FILENAME
+    if not meta_path.exists():
+        return {}
+    try:
+        raw = json.loads(meta_path.read_text(encoding="utf-8"))
+        return raw if isinstance(raw, dict) else {}
+    except Exception:
+        return {}
+
+
+def _is_version_pinned(ver_dir: Path) -> bool:
+    """Return True if a version directory is marked pinned in `_backup_meta.json`."""
+    return bool(_read_version_meta(ver_dir).get("pinned", False))
+
+
 def _pick_version_name(game_dir: Path, base_timestamp: str) -> str:
     """Pick a strictly newer version directory name even across rapid same-second runs."""
     existing = _list_version_dirs(game_dir)
@@ -243,7 +271,7 @@ def _dir_size_and_count(directory: Path) -> tuple[int, int]:
 
 
 class BackupEngine:
-    """Executes copy-only versioned backups, rename migrations, and safe restores."""
+    """Executes copy-only versioned backups, hardlink deduplication, pinning, and safe restores."""
 
     def __init__(
         self,
@@ -279,7 +307,6 @@ class BackupEngine:
         last_path = Path(last_path_str)
         if not last_path.exists() or not last_path.is_dir():
             return True, None
-        # Ensure the stored version actually belongs to the game's current sanitized folder name
         expected_game_dir = Path(target_root) / sanitize_folder_name(game.name)
         try:
             if os.path.normcase(str(last_path.parent.resolve())) != os.path.normcase(
@@ -324,7 +351,7 @@ class BackupEngine:
                 _rename_dir_with_retry(old_dir, new_dir)
                 self.state_store.update_game_rename(game_id, new_name, target_root_str, new_dir)
                 moved.append(str(new_dir))
-                self.logger.info("Yedek klasörü taşındı: %s -> %s", old_dir, new_dir)
+                self.logger.info("Backup folder moved: %s -> %s", old_dir, new_dir)
             except OSError as exc:
                 conflicts.append(f"{old_dir} ({exc})")
 
@@ -335,6 +362,205 @@ class BackupEngine:
             return True, t("msg_rename_moved", name=new_safe)
         return True, ""
 
+    def _link_or_copy_file(
+        self,
+        sf: SnapshotFile,
+        dest_file: Path,
+        *,
+        prev_ver_dir: Path | None,
+        subdir_name: str,
+        prev_file_hashes: dict[str, str],
+    ) -> bool:
+        """Hardlink `dest_file` from `prev_ver_dir` if cryptographically identical, else physical copy."""
+        if self.config.use_hardlinks and prev_ver_dir is not None and sf.file_hash:
+            prev_file = prev_ver_dir / subdir_name / sf.rel_path
+            prev_long = win_long_path(prev_file)
+            try:
+                if os.path.exists(prev_long):
+                    st_prev = os.stat(prev_long)
+                    if st_prev.st_size == sf.size:
+                        rel_key = f"{subdir_name}/{sf.rel_path.as_posix()}"
+                        known_hash = prev_file_hashes.get(rel_key)
+                        if not known_hash:
+                            known_hash = compute_file_sha256(prev_file, retry_delay=0.0)
+                        if known_hash == sf.file_hash:
+                            dst_long = win_long_path(dest_file)
+                            os.makedirs(win_long_path(dest_file.parent), exist_ok=True)
+                            os.link(prev_long, dst_long)
+                            return True
+            except OSError:
+                # Gracefully fall back to normal copy (e.g. exFAT/FAT32 or link limit reached)
+                pass
+
+        _copy_file_readonly_safe(sf.abs_path, dest_file, retry_delay=self.retry_delay)
+        return False
+
+    def _copy_to_single_target(
+        self,
+        game: GameEntry,
+        target_root_str: str,
+        snapshot: SourceSnapshot,
+        source_mappings: list[tuple[Path, str]],
+        safe_game_name: str,
+        base_timestamp: str,
+        created_iso: str,
+        progress_cb: ProgressCallback | None,
+    ) -> tuple[TargetBackupOutcome, dict[str, Any] | None]:
+        """Execute staging copy/hardlink, commit, and unpinned pruning on a single target root."""
+        target_root = Path(target_root_str)
+
+        has_space, free_bytes = _check_free_space(
+            target_root, snapshot.total_bytes, self.config.min_free_space_mb
+        )
+        if not has_space:
+            msg = t(
+                "err_low_disk_space",
+                target=target_root_str,
+                free=format_bytes(free_bytes),
+                needed=format_bytes(snapshot.total_bytes),
+                margin=self.config.min_free_space_mb,
+            )
+            self.logger.error("[%s] %s", game.name, msg)
+            return TargetBackupOutcome(target_root=target_root_str, status="error", message=msg), None
+
+        if progress_cb:
+            progress_cb(f"{game.name} -> {target_root_str}")
+
+        game_dir = target_root / safe_game_name
+        staging_dir = game_dir / f"{STAGING_PREFIX}{base_timestamp}_{uuid.uuid4().hex[:6]}"
+
+        try:
+            game_dir.mkdir(parents=True, exist_ok=True)
+            _cleanup_stale_staging(game_dir)
+
+            existing_before = _list_version_dirs(game_dir)
+            prev_ver_dir = existing_before[0] if (self.config.use_hardlinks and existing_before) else None
+            prev_file_hashes: dict[str, str] = {}
+            if prev_ver_dir is not None:
+                raw_fh = _read_version_meta(prev_ver_dir).get("file_hashes")
+                if isinstance(raw_fh, dict):
+                    prev_file_hashes = {str(k): str(v) for k, v in raw_fh.items() if isinstance(v, str)}
+
+            staging_dir.mkdir(parents=True, exist_ok=False)
+
+            hardlinked_count = 0
+            copied_bytes = 0
+            new_file_hashes: dict[str, str] = {}
+
+            for sf in snapshot.files:
+                _, subdir_name = source_mappings[sf.source_index]
+                dest_file = staging_dir / subdir_name / sf.rel_path
+                rel_key = f"{subdir_name}/{sf.rel_path.as_posix()}"
+                if sf.file_hash:
+                    new_file_hashes[rel_key] = sf.file_hash
+                linked = self._link_or_copy_file(
+                    sf,
+                    dest_file,
+                    prev_ver_dir=prev_ver_dir,
+                    subdir_name=subdir_name,
+                    prev_file_hashes=prev_file_hashes,
+                )
+                if linked:
+                    hardlinked_count += 1
+                else:
+                    copied_bytes += sf.size
+
+            meta_payload: dict[str, Any] = {
+                "game_id": game.id,
+                "game_name": game.name,
+                "created_at": created_iso,
+                "content_hash": snapshot.digest,
+                "file_count": snapshot.file_count,
+                "total_bytes": snapshot.total_bytes,
+                "hardlinked_count": hardlinked_count,
+                "copied_bytes": copied_bytes,
+                "pinned": False,
+                "note": "",
+                "source_mappings": [
+                    {
+                        "source": str(src_path),
+                        "subdir": subdir_name,
+                        "is_file": src_path.is_file(),
+                    }
+                    for src_path, subdir_name in source_mappings
+                ],
+                "file_hashes": new_file_hashes,
+            }
+            (staging_dir / META_FILENAME).write_text(
+                json.dumps(meta_payload, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+
+            version_name = _pick_version_name(game_dir, base_timestamp)
+            final_dir = game_dir / version_name
+            _rename_dir_with_retry(staging_dir, final_dir)
+
+            # Prune old UNPINNED versions ONLY AFTER the new version is safely committed
+            pruned: list[str] = []
+            all_versions = _list_version_dirs(game_dir)
+            unpinned_versions = [v for v in all_versions if not _is_version_pinned(v)]
+            max_keep = self.config.max_versions
+            if len(unpinned_versions) > max_keep:
+                for old_dir in unpinned_versions[max_keep:]:
+                    try:
+                        remove_tree_safe(old_dir)
+                        pruned.append(old_dir.name)
+                    except OSError as prune_err:
+                        self.logger.warning(
+                            "[%s] Old version could not be pruned (%s): %s",
+                            game.name,
+                            old_dir,
+                            prune_err,
+                        )
+
+            state_update = {
+                "target_root": target_root_str,
+                "content_hash": snapshot.digest,
+                "version_name": version_name,
+                "version_path": str(final_dir),
+                "backed_up_at": created_iso,
+                "file_count": snapshot.file_count,
+                "total_bytes": snapshot.total_bytes,
+                "stat_signature": snapshot.stat_signature,
+            }
+
+            msg = t(
+                "msg_backed_up",
+                ver=version_name,
+                files=snapshot.file_count,
+                size=format_bytes(snapshot.total_bytes),
+            )
+            if hardlinked_count > 0:
+                msg += t("msg_hardlinked_suffix", count=hardlinked_count)
+            if pruned:
+                msg += t("msg_pruned_suffix", count=len(pruned))
+            self.logger.info("[%s] [%s] %s", game.name, target_root_str, msg)
+
+            return (
+                TargetBackupOutcome(
+                    target_root=target_root_str,
+                    status="backed_up",
+                    version_name=version_name,
+                    version_path=str(final_dir),
+                    pruned_versions=pruned,
+                    file_count=snapshot.file_count,
+                    total_bytes=snapshot.total_bytes,
+                    hardlinked_count=hardlinked_count,
+                    copied_bytes=copied_bytes,
+                    message=msg,
+                ),
+                state_update,
+            )
+        except Exception as exc:
+            if staging_dir.exists():
+                try:
+                    remove_tree_safe(staging_dir)
+                except OSError:
+                    pass
+            msg = t("err_copy_failed", target=target_root_str, err=exc)
+            self.logger.error("[%s] %s", game.name, msg)
+            return TargetBackupOutcome(target_root=target_root_str, status="error", message=msg), None
+
     def backup_game(
         self,
         game: GameEntry,
@@ -342,7 +568,7 @@ class BackupEngine:
         force: bool = False,
         progress_cb: ProgressCallback | None = None,
     ) -> GameBackupResult:
-        """Scan a game's save folder(s) and copy to all configured targets if changed."""
+        """Scan a game's save folder(s) and copy/hardlink to all configured targets concurrently if changed."""
         if progress_cb:
             progress_cb(f"{game.name}: ...")
 
@@ -352,6 +578,7 @@ class BackupEngine:
                 game.source_paths,
                 excludes,
                 retry_delay=self.retry_delay,
+                compute_hash=False,
             )
         except Exception as exc:
             msg = t("err_read_sources", err=exc)
@@ -388,44 +615,27 @@ class BackupEngine:
             ]
             return GameBackupResult(game_id=game.id, game_name=game.name, outcomes=outcomes)
 
-        now_dt = datetime.now()
-        base_timestamp = now_dt.strftime("%Y-%m-%d_%H-%M-%S")
-        created_iso = now_dt.isoformat(timespec="seconds")
-        safe_game_name = sanitize_folder_name(game.name)
-        source_mappings = _assign_source_subdirs(snapshot.existing_sources)
-
-        outcomes: list[TargetBackupOutcome] = []
-
-        for target_root_str in self.config.backup_targets:
-            target_root = Path(target_root_str)
-
-            # Overlap guard: prevent infinite recursive copy when source & target are nested
-            if any(paths_overlap(src, target_root) for src in snapshot.existing_sources):
-                msg = t("err_paths_overlap", target=target_root_str)
-                self.logger.error("[%s] %s", game.name, msg)
-                outcomes.append(
-                    TargetBackupOutcome(target_root=target_root_str, status="error", message=msg)
-                )
-                continue
-
-            if not _is_target_drive_available(target_root):
-                msg = t("err_drive_unavailable", target=target_root_str)
-                self.logger.error("[%s] %s", game.name, msg)
-                outcomes.append(
-                    TargetBackupOutcome(
-                        target_root=target_root_str,
-                        status="error",
-                        message=msg,
+        # Fast stat pre-check: skip reading file bytes when (path, size, mtime_ns) signature is unchanged
+        if not force and snapshot.stat_signature:
+            cached_digest = self.state_store.get_cached_digest(game.id, snapshot.stat_signature)
+            if cached_digest:
+                fast_outcomes: list[TargetBackupOutcome] = []
+                fast_all_unchanged = True
+                for target_root_str in self.config.backup_targets:
+                    target_root = Path(target_root_str)
+                    if any(paths_overlap(src, target_root) for src in snapshot.existing_sources):
+                        fast_all_unchanged = False
+                        break
+                    if not _is_target_drive_available(target_root):
+                        fast_all_unchanged = False
+                        break
+                    needed, existing_ver = self._needs_backup_for_target(
+                        game, target_root_str, cached_digest
                     )
-                )
-                continue
-
-            if not force:
-                needed, existing_ver = self._needs_backup_for_target(
-                    game, target_root_str, snapshot.digest
-                )
-                if not needed:
-                    outcomes.append(
+                    if needed:
+                        fast_all_unchanged = False
+                        break
+                    fast_outcomes.append(
                         TargetBackupOutcome(
                             target_root=target_root_str,
                             status="unchanged",
@@ -435,142 +645,143 @@ class BackupEngine:
                             message=t("msg_unchanged"),
                         )
                     )
-                    continue
+                if fast_all_unchanged and len(fast_outcomes) == len(self.config.backup_targets):
+                    return GameBackupResult(
+                        game_id=game.id,
+                        game_name=game.name,
+                        content_hash=cached_digest,
+                        file_count=snapshot.file_count,
+                        total_bytes=snapshot.total_bytes,
+                        outcomes=fast_outcomes,
+                    )
 
-            # Low disk space protection
-            has_space, free_bytes = _check_free_space(
-                target_root, snapshot.total_bytes, self.config.min_free_space_mb
-            )
-            if not has_space:
-                msg = t(
-                    "err_low_disk_space",
-                    target=target_root_str,
-                    free=format_bytes(free_bytes),
-                    needed=format_bytes(snapshot.total_bytes),
-                    margin=self.config.min_free_space_mb,
-                )
+        # Full SHA-256 content verification (also populates per-file hashes for NTFS hardlinking)
+        try:
+            compute_snapshot_digest(snapshot, retry_delay=self.retry_delay)
+        except Exception as exc:
+            msg = t("err_read_sources", err=exc)
+            self.logger.error("[%s] %s", game.name, msg)
+            outcomes = [
+                TargetBackupOutcome(target_root=t_root, status="error", message=msg)
+                for t_root in self.config.backup_targets
+            ]
+            return GameBackupResult(game_id=game.id, game_name=game.name, outcomes=outcomes)
+
+        self.state_store.set_cached_digest(
+            game.id, game.name, snapshot.stat_signature, snapshot.digest
+        )
+
+        now_dt = datetime.now()
+        base_timestamp = now_dt.strftime("%Y-%m-%d_%H-%M-%S")
+        created_iso = now_dt.isoformat(timespec="seconds")
+        safe_game_name = sanitize_folder_name(game.name)
+        source_mappings = _assign_source_subdirs(snapshot.existing_sources)
+
+        # Pre-check each target on the main thread; collect targets requiring actual disk copy
+        outcomes_by_idx: dict[int, TargetBackupOutcome] = {}
+        copy_jobs: list[tuple[int, str]] = []
+
+        for idx, target_root_str in enumerate(self.config.backup_targets):
+            target_root = Path(target_root_str)
+
+            if any(paths_overlap(src, target_root) for src in snapshot.existing_sources):
+                msg = t("err_paths_overlap", target=target_root_str)
                 self.logger.error("[%s] %s", game.name, msg)
-                outcomes.append(
-                    TargetBackupOutcome(target_root=target_root_str, status="error", message=msg)
+                outcomes_by_idx[idx] = TargetBackupOutcome(
+                    target_root=target_root_str, status="error", message=msg
                 )
                 continue
 
-            if progress_cb:
-                progress_cb(f"{game.name} -> {target_root_str}")
-
-            game_dir = target_root / safe_game_name
-            staging_dir = game_dir / f"{STAGING_PREFIX}{base_timestamp}_{uuid.uuid4().hex[:6]}"
-
-            try:
-                game_dir.mkdir(parents=True, exist_ok=True)
-                _cleanup_stale_staging(game_dir)
-                staging_dir.mkdir(parents=True, exist_ok=False)
-
-                for sf in snapshot.files:
-                    _, subdir_name = source_mappings[sf.source_index]
-                    dest_file = staging_dir / subdir_name / sf.rel_path
-                    _copy_file_readonly_safe(sf.abs_path, dest_file, retry_delay=self.retry_delay)
-
-                meta_payload = {
-                    "game_id": game.id,
-                    "game_name": game.name,
-                    "created_at": created_iso,
-                    "content_hash": snapshot.digest,
-                    "file_count": snapshot.file_count,
-                    "total_bytes": snapshot.total_bytes,
-                    "source_mappings": [
-                        {
-                            "source": str(src_path),
-                            "subdir": subdir_name,
-                            "is_file": src_path.is_file(),
-                        }
-                        for src_path, subdir_name in source_mappings
-                    ],
-                }
-                (staging_dir / META_FILENAME).write_text(
-                    json.dumps(meta_payload, ensure_ascii=False, indent=2),
-                    encoding="utf-8",
+            if not _is_target_drive_available(target_root):
+                msg = t("err_drive_unavailable", target=target_root_str)
+                self.logger.error("[%s] %s", game.name, msg)
+                outcomes_by_idx[idx] = TargetBackupOutcome(
+                    target_root=target_root_str, status="error", message=msg
                 )
+                continue
 
-                version_name = _pick_version_name(game_dir, base_timestamp)
-                final_dir = game_dir / version_name
-                _rename_dir_with_retry(staging_dir, final_dir)
-
-                # Prune old versions ONLY AFTER the new version is safely committed
-                pruned: list[str] = []
-                all_versions = _list_version_dirs(game_dir)
-                max_keep = self.config.max_versions
-                if len(all_versions) > max_keep:
-                    for old_dir in all_versions[max_keep:]:
-                        try:
-                            remove_tree_safe(old_dir)
-                            pruned.append(old_dir.name)
-                        except OSError as prune_err:
-                            self.logger.warning(
-                                "[%s] Eski sürüm silinemedi (%s): %s",
-                                game.name,
-                                old_dir,
-                                prune_err,
-                            )
-
-                self.state_store.set_target_state(
-                    game.id,
-                    game.name,
-                    target_root_str,
-                    content_hash=snapshot.digest,
-                    version_name=version_name,
-                    version_path=str(final_dir),
-                    backed_up_at=created_iso,
-                    file_count=snapshot.file_count,
-                    total_bytes=snapshot.total_bytes,
+            if not force:
+                needed, existing_ver = self._needs_backup_for_target(
+                    game, target_root_str, snapshot.digest
                 )
-
-                msg = t(
-                    "msg_backed_up",
-                    ver=version_name,
-                    files=snapshot.file_count,
-                    size=format_bytes(snapshot.total_bytes),
-                )
-                if pruned:
-                    msg += t("msg_pruned_suffix", count=len(pruned))
-                self.logger.info("[%s] [%s] %s", game.name, target_root_str, msg)
-
-                outcomes.append(
-                    TargetBackupOutcome(
+                if not needed:
+                    outcomes_by_idx[idx] = TargetBackupOutcome(
                         target_root=target_root_str,
-                        status="backed_up",
-                        version_name=version_name,
-                        version_path=str(final_dir),
-                        pruned_versions=pruned,
+                        status="unchanged",
+                        version_name=existing_ver,
                         file_count=snapshot.file_count,
                         total_bytes=snapshot.total_bytes,
-                        message=msg,
+                        message=t("msg_unchanged"),
                     )
-                )
-            except Exception as exc:
-                if staging_dir.exists():
-                    try:
-                        remove_tree_safe(staging_dir)
-                    except OSError:
-                        pass
-                msg = t("err_copy_failed", target=target_root_str, err=exc)
-                self.logger.error("[%s] %s", game.name, msg)
-                outcomes.append(
-                    TargetBackupOutcome(
-                        target_root=target_root_str,
-                        status="error",
-                        message=msg,
+                    continue
+
+            copy_jobs.append((idx, target_root_str))
+
+        state_updates: list[dict[str, Any]] = []
+        if len(copy_jobs) == 1:
+            idx, t_str = copy_jobs[0]
+            outcome, st_upd = self._copy_to_single_target(
+                game,
+                t_str,
+                snapshot,
+                source_mappings,
+                safe_game_name,
+                base_timestamp,
+                created_iso,
+                progress_cb,
+            )
+            outcomes_by_idx[idx] = outcome
+            if st_upd is not None:
+                state_updates.append(st_upd)
+        elif len(copy_jobs) >= 2:
+            max_workers = min(4, len(copy_jobs))
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                futures = [
+                    (
+                        idx,
+                        pool.submit(
+                            self._copy_to_single_target,
+                            game,
+                            t_str,
+                            snapshot,
+                            source_mappings,
+                            safe_game_name,
+                            base_timestamp,
+                            created_iso,
+                            progress_cb,
+                        ),
                     )
-                )
+                    for idx, t_str in copy_jobs
+                ]
+                for idx, fut in futures:
+                    outcome, st_upd = fut.result()
+                    outcomes_by_idx[idx] = outcome
+                    if st_upd is not None:
+                        state_updates.append(st_upd)
+
+        for upd in state_updates:
+            self.state_store.set_target_state(
+                game.id,
+                game.name,
+                upd["target_root"],
+                content_hash=upd["content_hash"],
+                version_name=upd["version_name"],
+                version_path=upd["version_path"],
+                backed_up_at=upd["backed_up_at"],
+                file_count=upd["file_count"],
+                total_bytes=upd["total_bytes"],
+                stat_signature=upd["stat_signature"],
+            )
 
         self.state_store.save()
+        ordered_outcomes = [outcomes_by_idx[i] for i in range(len(self.config.backup_targets))]
         return GameBackupResult(
             game_id=game.id,
             game_name=game.name,
             content_hash=snapshot.digest,
             file_count=snapshot.file_count,
             total_bytes=snapshot.total_bytes,
-            outcomes=outcomes,
+            outcomes=ordered_outcomes,
         )
 
     def backup_all(
@@ -608,6 +819,53 @@ class BackupEngine:
             self.logger.info("Backup run finished: %s", summary)
             return results
 
+    def update_version_metadata(
+        self,
+        version_path: Path | str,
+        *,
+        pinned: bool | None = None,
+        note: str | None = None,
+        sync_across_targets: bool = False,
+        game_name: str | None = None,
+    ) -> list[str]:
+        """Pin/unpin or update the user note on a backup version (optionally syncing C: & D: copies)."""
+        primary_dir = Path(version_path)
+        target_dirs: list[Path] = []
+        seen_norms: set[str] = set()
+
+        def _add_dir(p: Path) -> None:
+            if not p.exists() or not p.is_dir():
+                return
+            norm = os.path.normcase(os.path.abspath(str(p)))
+            if norm not in seen_norms:
+                seen_norms.add(norm)
+                target_dirs.append(p)
+
+        _add_dir(primary_dir)
+        if sync_across_targets and game_name:
+            safe_name = sanitize_folder_name(game_name)
+            ver_name = primary_dir.name
+            for t_root_str in self.config.backup_targets:
+                t_root = Path(t_root_str)
+                if _is_target_drive_available(t_root):
+                    _add_dir(t_root / safe_name / ver_name)
+
+        updated: list[str] = []
+        for vdir in target_dirs:
+            meta = _read_version_meta(vdir)
+            if not meta:
+                meta = {
+                    "game_name": game_name or vdir.parent.name,
+                    "created_at": vdir.name,
+                }
+            if pinned is not None:
+                meta["pinned"] = bool(pinned)
+            if note is not None:
+                meta["note"] = str(note).strip()
+            atomic_write_json(vdir / META_FILENAME, meta)
+            updated.append(str(vdir))
+        return updated
+
     def list_versions(self, game: GameEntry) -> list[VersionInfo]:
         """Inspect all configured backup targets and list available versions for a game."""
         safe_game_name = sanitize_folder_name(game.name)
@@ -619,25 +877,15 @@ class BackupEngine:
                 continue
             game_dir = target_root / safe_game_name
             for ver_dir in _list_version_dirs(game_dir):
-                meta_path = ver_dir / META_FILENAME
-                created_at = ver_dir.name
-                content_hash = ""
-                file_count = 0
-                total_bytes = 0
-                source_mappings: list[dict[str, str]] = []
-
-                if meta_path.exists():
-                    try:
-                        meta = json.loads(meta_path.read_text(encoding="utf-8"))
-                        created_at = str(meta.get("created_at") or ver_dir.name)
-                        content_hash = str(meta.get("content_hash") or "")
-                        file_count = int(meta.get("file_count") or 0)
-                        total_bytes = int(meta.get("total_bytes") or 0)
-                        raw_map = meta.get("source_mappings") or []
-                        if isinstance(raw_map, list):
-                            source_mappings = raw_map
-                    except Exception:
-                        pass
+                meta = _read_version_meta(ver_dir)
+                created_at = str(meta.get("created_at") or ver_dir.name)
+                content_hash = str(meta.get("content_hash") or "")
+                file_count = int(meta.get("file_count") or 0)
+                total_bytes = int(meta.get("total_bytes") or 0)
+                pinned = bool(meta.get("pinned", False))
+                note = str(meta.get("note") or "")
+                raw_map = meta.get("source_mappings") or []
+                source_mappings = raw_map if isinstance(raw_map, list) else []
 
                 if file_count == 0 and total_bytes == 0:
                     file_count, total_bytes = _dir_size_and_count(ver_dir)
@@ -653,6 +901,8 @@ class BackupEngine:
                         file_count=file_count,
                         total_bytes=total_bytes,
                         source_mappings=source_mappings,
+                        pinned=pinned,
+                        note=note,
                     )
                 )
 
@@ -671,8 +921,22 @@ class BackupEngine:
                 counts[target_root_str] = len(_list_version_dirs(target_root / safe_game_name))
         return counts
 
+    def count_versions_detail_per_target(self, game: GameEntry) -> dict[str, tuple[int, int]]:
+        """Return (total_versions, pinned_versions) per target, or (-1, 0) if drive unavailable."""
+        safe_game_name = sanitize_folder_name(game.name)
+        details: dict[str, tuple[int, int]] = {}
+        for target_root_str in self.config.backup_targets:
+            target_root = Path(target_root_str)
+            if not _is_target_drive_available(target_root):
+                details[target_root_str] = (-1, 0)
+            else:
+                vdirs = _list_version_dirs(target_root / safe_game_name)
+                pinned_cnt = sum(1 for vd in vdirs if _is_version_pinned(vd))
+                details[target_root_str] = (len(vdirs), pinned_cnt)
+        return details
+
     def get_total_backup_usage(self) -> dict[str, int]:
-        """Return total backup bytes stored on each configured target root."""
+        """Return true physical backup bytes stored on each target root (deduplicating NTFS hardlinks)."""
         usage: dict[str, int] = {}
         for target_root_str in self.config.backup_targets:
             target_root = Path(target_root_str)
@@ -680,11 +944,18 @@ class BackupEngine:
                 usage[target_root_str] = 0
                 continue
             total = 0
+            seen_hardlink_inodes: set[tuple[int, int]] = set()
             try:
                 for root, _, filenames in os.walk(target_root):
                     for fname in filenames:
                         try:
-                            total += os.stat(win_long_path(Path(root) / fname)).st_size
+                            st = os.stat(win_long_path(Path(root) / fname))
+                            if st.st_nlink > 1 and st.st_ino:
+                                inode_key = (st.st_dev, st.st_ino)
+                                if inode_key in seen_hardlink_inodes:
+                                    continue
+                                seen_hardlink_inodes.add(inode_key)
+                            total += st.st_size
                         except OSError:
                             pass
             except OSError:
@@ -699,16 +970,7 @@ class BackupEngine:
         create_safety_backup: bool = True,
         clean_restore: bool = False,
     ) -> RestoreResult:
-        """Restore a backup version back to its original save path(s).
-
-        When `create_safety_backup` is True, the current contents of the game's
-        original save path(s) are first copied into a unique `_pre_restore_<timestamp>`
-        folder next to the backup versions so the operation is always reversible.
-
-        When `clean_restore` is True, existing files inside the original directory
-        are cleared after the safety backup succeeds so newer corrupted files do
-        not remain mixed into the restored state.
-        """
+        """Restore a backup version back to its original save path(s)."""
         try:
             with BackupLock(self.state_store.data_dir):
                 return self._restore_version_locked(
@@ -770,7 +1032,7 @@ class BackupEngine:
                 if copied_any:
                     safety_path_str = str(safety_dir)
                     self.logger.info(
-                        "[%s] Geri yükleme öncesi güvenlik kopyası alındı: %s",
+                        "[%s] Pre-restore safety snapshot saved: %s",
                         version.game_name,
                         safety_dir,
                     )

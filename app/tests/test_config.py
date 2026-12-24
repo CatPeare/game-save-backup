@@ -10,7 +10,9 @@ from src.config import (
     ConfigManager,
     StateStore,
     clear_log_file,
+    export_portable_profile,
     format_bytes,
+    import_portable_profile,
     sanitize_folder_name,
     setup_logger,
     win_long_path,
@@ -137,3 +139,67 @@ def test_toast_script_escapes_dollar_backtick_and_herestring():
     assert "$xml = @'" in script
     assert "SaveGuard $100 `test` &amp; &lt;ok&gt;" in script
     assert "\n'@\nLine2" not in script
+
+
+def test_portable_profile_export_and_cross_pc_import(tmp_path: Path):
+    pc1_roots = {
+        "%USERPROFILE%": tmp_path / "PC1" / "Users" / "Alice",
+        "%DOCUMENTS%": tmp_path / "PC1" / "Users" / "Alice" / "Documents",
+        "%SAVEDGAMES%": tmp_path / "PC1" / "Users" / "Alice" / "Saved Games",
+        "%APPDATA%": tmp_path / "PC1" / "Users" / "Alice" / "AppData" / "Roaming",
+        "%LOCALAPPDATA%": tmp_path / "PC1" / "Users" / "Alice" / "AppData" / "Local",
+        "%LOCALLOW%": tmp_path / "PC1" / "Users" / "Alice" / "AppData" / "LocalLow",
+        "%STEAM%": tmp_path / "PC1" / "Steam",
+    }
+
+    cfg1 = AppConfig(
+        ignored_scan_paths=[str(pc1_roots["%SAVEDGAMES%"] / "Respawn" / "Apex")],
+        games=[
+            GameEntry(
+                name="Elden Ring",
+                source_paths=[str(pc1_roots["%APPDATA%"] / "EldenRing")],
+            ),
+            GameEntry(
+                name="Hollow Knight",
+                source_paths=[str(pc1_roots["%LOCALLOW%"] / "Team Cherry" / "Hollow Knight")],
+            ),
+            GameEntry(
+                name="Terraria Steam",
+                source_paths=[str(pc1_roots["%STEAM%"] / "userdata" / "11111" / "105600" / "remote")],
+            ),
+        ],
+    )
+
+    profile_file = tmp_path / "portable_profile.json"
+    exported = export_portable_profile(cfg1, profile_file, roots_override=pc1_roots)
+    assert exported["games"][0]["source_paths"] == [r"%APPDATA%\EldenRing"]
+    assert exported["games"][1]["source_paths"] == [r"%LOCALLOW%\Team Cherry\Hollow Knight"]
+    assert exported["games"][2]["source_paths"] == [r"%STEAM%\userdata\11111\105600\remote"]
+    assert exported["ignored_scan_paths"] == [r"%SAVEDGAMES%\Respawn\Apex"]
+
+    # Simulate PC2 with different username, OneDrive Documents, and single Steam account 22222 on E:\Steam
+    pc2_steam = tmp_path / "PC2" / "E_Drive" / "Steam"
+    (pc2_steam / "userdata" / "22222" / "105600" / "remote").mkdir(parents=True)
+    pc2_roots = {
+        "%USERPROFILE%": tmp_path / "PC2" / "Users" / "Bob",
+        "%DOCUMENTS%": tmp_path / "PC2" / "Users" / "Bob" / "OneDrive" / "Documents",
+        "%SAVEDGAMES%": tmp_path / "PC2" / "Users" / "Bob" / "Saved Games",
+        "%APPDATA%": tmp_path / "PC2" / "Users" / "Bob" / "AppData" / "Roaming",
+        "%LOCALAPPDATA%": tmp_path / "PC2" / "Users" / "Bob" / "AppData" / "Local",
+        "%LOCALLOW%": tmp_path / "PC2" / "Users" / "Bob" / "AppData" / "LocalLow",
+        "%STEAM%": pc2_steam,
+    }
+
+    cfg2 = AppConfig(backup_targets=[str(tmp_path / "PC2" / "Backups")])
+    added_games, added_ignored = import_portable_profile(
+        cfg2,
+        profile_file,
+        merge=True,
+        roots_override=pc2_roots,
+    )
+    assert added_games == 3
+    assert added_ignored == 1
+    assert cfg2.games[0].source_paths == [str(pc2_roots["%APPDATA%"] / "EldenRing")]
+    assert cfg2.games[1].source_paths == [str(pc2_roots["%LOCALLOW%"] / "Team Cherry" / "Hollow Knight")]
+    assert cfg2.games[2].source_paths == [str(pc2_steam / "userdata" / "22222" / "105600" / "remote")]
+    assert cfg2.ignored_scan_paths == [str(pc2_roots["%SAVEDGAMES%"] / "Respawn" / "Apex")]

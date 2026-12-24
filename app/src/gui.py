@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime
 import os
 from pathlib import Path
@@ -20,7 +21,9 @@ from .config import (
     ConfigManager,
     StateStore,
     clear_log_file,
+    export_portable_profile,
     format_bytes,
+    import_portable_profile,
     sanitize_folder_name,
     setup_logger,
 )
@@ -106,6 +109,37 @@ def _short_iso(iso_str: str | None) -> str:
     if not iso_str:
         return t("never_backed_up")
     return iso_str.replace("T", " ")[:16]
+
+
+@dataclass
+class _GameCardSlot:
+    """Reusable widget slot in `My Games` avoiding widget destroy/create overhead on page flips."""
+
+    frame: ctk.CTkFrame
+    select_var: tk.BooleanVar
+    select_cb: ctk.CTkCheckBox
+    switch_var: tk.BooleanVar
+    switch: ctk.CTkSwitch
+    name_lbl: ctk.CTkLabel
+    badge_lbl: ctk.CTkLabel
+    sub_lbl: ctk.CTkLabel
+    game: GameEntry | None = None
+    updating: bool = False
+
+
+@dataclass
+class _ScanCardSlot:
+    """Reusable widget slot in `Auto-Scan` avoiding widget destroy/create overhead on page flips."""
+
+    frame: ctk.CTkFrame
+    check_var: tk.BooleanVar
+    checkbox: ctk.CTkCheckBox
+    title_lbl: ctk.CTkLabel
+    sub_lbl: ctk.CTkLabel
+    action_btn: ctk.CTkButton
+    cand: ScanCandidate | None = None
+    action_visible: bool = True
+    updating: bool = False
 
 
 class GameEditorDialog(ctk.CTkToplevel):
@@ -350,6 +384,7 @@ class GameEditorDialog(ctk.CTkToplevel):
                     paths_copy,
                     self.parent_app.config.global_exclude_patterns,
                     retry_delay=0.0,
+                    compute_hash=False,
                 )
                 total_mb = snap.total_bytes / (1024 * 1024)
                 txt = t("lbl_size_total", files=snap.file_count, size=format_bytes(snap.total_bytes))
@@ -426,6 +461,178 @@ class GameEditorDialog(ctk.CTkToplevel):
 
         self.on_save(entry)
         self.destroy()
+
+
+class RemoveGameDialog(ctk.CTkToplevel):
+    """Modal offering one-click 'Remove Only' vs 'Remove & Ignore in Auto-Scan'."""
+
+    def __init__(
+        self,
+        parent: "SaveGuardApp",
+        games: list[GameEntry],
+        on_confirm: Callable[[bool], None],
+    ) -> None:
+        super().__init__(parent)
+        self.on_confirm = on_confirm
+
+        self.title(t("delete_game_title"))
+        self.geometry("540x240")
+        self.minsize(480, 220)
+        self.configure(fg_color=COLOR_BG)
+        self.transient(parent)
+        self.grab_set()
+
+        container = ctk.CTkFrame(self, fg_color="transparent")
+        container.pack(fill="both", expand=True, padx=22, pady=18)
+
+        hdr_text = (
+            t("remove_dialog_hdr", name=games[0].name)
+            if len(games) == 1
+            else t("remove_dialog_bulk_hdr", count=len(games))
+        )
+        ctk.CTkLabel(
+            container,
+            text=hdr_text,
+            font=ctk.CTkFont(size=17, weight="bold"),
+            text_color=COLOR_TEXT,
+        ).pack(anchor="w", pady=(0, 8))
+
+        ctk.CTkLabel(
+            container,
+            text=t("remove_dialog_info"),
+            justify="left",
+            anchor="w",
+            wraplength=490,
+            font=parent._f12,
+            text_color=COLOR_MUTED,
+        ).pack(fill="x", pady=(0, 18))
+
+        footer = ctk.CTkFrame(container, fg_color="transparent")
+        footer.pack(fill="x", side="bottom")
+
+        ctk.CTkButton(
+            footer,
+            text=t("btn_cancel"),
+            width=96,
+            height=34,
+            fg_color=COLOR_NEUTRAL_BTN,
+            hover_color=COLOR_NEUTRAL_HOVER,
+            text_color=COLOR_TEXT,
+            command=self.destroy,
+        ).pack(side="right", padx=(8, 0))
+
+        ctk.CTkButton(
+            footer,
+            text=t("btn_remove_and_ignore"),
+            width=152,
+            height=34,
+            fg_color=COLOR_AMBER,
+            hover_color=COLOR_AMBER_HOVER,
+            font=parent._f12b,
+            command=lambda: self._finish(also_ignore=True),
+        ).pack(side="right", padx=(8, 0))
+
+        ctk.CTkButton(
+            footer,
+            text=t("btn_remove_only"),
+            width=124,
+            height=34,
+            fg_color=COLOR_DANGER,
+            hover_color=COLOR_DANGER_HOVER,
+            font=parent._f12b,
+            command=lambda: self._finish(also_ignore=False),
+        ).pack(side="right")
+
+    def _finish(self, also_ignore: bool) -> None:
+        self.destroy()
+        self.on_confirm(also_ignore)
+
+
+class VersionNoteDialog(ctk.CTkToplevel):
+    """Modal for editing a backup version's milestone note and pin lock."""
+
+    def __init__(
+        self,
+        parent: "SaveGuardApp",
+        version: VersionInfo,
+        on_save: Callable[[bool, str], None],
+    ) -> None:
+        super().__init__(parent)
+        self.version = version
+        self.on_save = on_save
+        self.pin_var = tk.BooleanVar(value=version.pinned)
+
+        self.title(t("note_dialog_title"))
+        self.geometry("540x250")
+        self.minsize(480, 230)
+        self.configure(fg_color=COLOR_BG)
+        self.transient(parent)
+        self.grab_set()
+
+        container = ctk.CTkFrame(self, fg_color="transparent")
+        container.pack(fill="both", expand=True, padx=22, pady=18)
+
+        ctk.CTkLabel(
+            container,
+            text=t("note_dialog_hdr", game=version.game_name, ver=version.version_name),
+            font=ctk.CTkFont(size=17, weight="bold"),
+            text_color=COLOR_TEXT,
+        ).pack(anchor="w", pady=(0, 10))
+
+        ctk.CTkLabel(
+            container,
+            text=t("lbl_version_note"),
+            font=parent._f12b,
+            text_color=COLOR_TEXT,
+        ).pack(anchor="w")
+
+        self.note_entry = ctk.CTkEntry(
+            container,
+            placeholder_text=t("ph_version_note"),
+            height=36,
+        )
+        self.note_entry.pack(fill="x", pady=(4, 12))
+        if version.note:
+            self.note_entry.insert(0, version.note)
+        self.note_entry.bind("<Return>", lambda _e: self._submit())
+
+        ctk.CTkCheckBox(
+            container,
+            text=t("cb_pin_this_version"),
+            variable=self.pin_var,
+            font=parent._f12,
+        ).pack(anchor="w", pady=(0, 14))
+
+        footer = ctk.CTkFrame(container, fg_color="transparent")
+        footer.pack(fill="x", side="bottom")
+        ctk.CTkButton(
+            footer,
+            text=t("btn_cancel"),
+            width=96,
+            height=34,
+            fg_color=COLOR_NEUTRAL_BTN,
+            hover_color=COLOR_NEUTRAL_HOVER,
+            text_color=COLOR_TEXT,
+            command=self.destroy,
+        ).pack(side="right", padx=(8, 0))
+        ctk.CTkButton(
+            footer,
+            text=t("btn_save"),
+            width=116,
+            height=34,
+            fg_color=COLOR_PRIMARY,
+            hover_color=COLOR_PRIMARY_HOVER,
+            font=parent._f12b,
+            command=self._submit,
+        ).pack(side="right")
+
+        self.after(50, self.note_entry.focus_set)
+
+    def _submit(self) -> None:
+        note = self.note_entry.get().strip()
+        pinned = bool(self.pin_var.get())
+        self.destroy()
+        self.on_save(pinned, note)
 
 
 class RestoreConfirmDialog(ctk.CTkToplevel):
@@ -562,8 +769,8 @@ class SaveGuardApp(ctk.CTk):
         ctk.set_default_color_theme("blue")
 
         self.title(t("app_window_title", app=__app_name__))
-        self.geometry("1160x740")
-        self.minsize(960, 620)
+        self.geometry("1180x760")
+        self.minsize(980, 630)
         self.configure(fg_color=COLOR_BG)
 
         # Shared pre-allocated fonts so card rendering stays fast and leak-free
@@ -579,19 +786,26 @@ class SaveGuardApp(ctk.CTk):
         self._busy_scan = False
         self._busy_restore = False
         self._active_tab = "games"
+
+        # Selection & pagination state
+        self._selected_game_ids: set[str] = set()
         self._scan_candidates: list[ScanCandidate] = []
-        self._scan_check_vars: dict[str, tk.BooleanVar] = {}
-        self._scan_card_widgets: dict[str, ctk.CTkFrame] = {}
+        self._selected_scan_paths: set[str] = set()
         self._scan_page: int = 0
         self._games_page: int = 0
         self._scan_search_after_id: str | None = None
         self._games_search_after_id: str | None = None
+
+        # Reusable widget pools
+        self._game_card_slots: list[_GameCardSlot] = []
+        self._games_packed_count: int = 0
+        self._scan_card_slots: list[_ScanCardSlot] = []
+        self._scan_packed_count: int = 0
+
         self._task_status: TaskStatus = TaskStatus(installed=False)
         self._target_entries: list[ctk.CTkEntry] = []
         self._target_usage_bytes: dict[str, int] = {}
-        self._game_version_counts: dict[str, dict[str, int]] = {}
-        self._game_title_labels: dict[str, ctk.CTkLabel] = {}
-        self._game_badge_labels: dict[str, ctk.CTkLabel] = {}
+        self._game_version_counts: dict[str, dict[str, tuple[int, int]]] = {}
 
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self._build_layout()
@@ -657,18 +871,19 @@ class SaveGuardApp(ctk.CTk):
         self.title(t("app_window_title", app=__app_name__))
 
         current_tab = self._active_tab
-        saved_checked = {p: bool(v.get()) for p, v in self._scan_check_vars.items()}
 
         if hasattr(self, "sidebar") and self.sidebar.winfo_exists():
             self.sidebar.destroy()
         if hasattr(self, "content_host") and self.content_host.winfo_exists():
             self.content_host.destroy()
 
+        # Reset widget slot pools so fresh localized cards are constructed
+        self._game_card_slots = []
+        self._games_packed_count = 0
+        self._scan_card_slots = []
+        self._scan_packed_count = 0
+
         self._build_layout()
-        self._scan_check_vars = {
-            c.path: tk.BooleanVar(value=saved_checked.get(c.path, False))
-            for c in self._scan_candidates
-        }
         self._update_scheduler_badges()
         if self._scan_candidates:
             self._update_scan_counters_only()
@@ -821,7 +1036,7 @@ class SaveGuardApp(ctk.CTk):
     def _build_games_view(self) -> ctk.CTkFrame:
         view = ctk.CTkFrame(self.content_host, fg_color=COLOR_BG)
         view.grid_columnconfigure(0, weight=1)
-        view.grid_rowconfigure(4, weight=1)
+        view.grid_rowconfigure(5, weight=1)
 
         header = ctk.CTkFrame(view, fg_color="transparent")
         header.grid(row=0, column=0, sticky="ew", padx=24, pady=(20, 12))
@@ -897,13 +1112,14 @@ class SaveGuardApp(ctk.CTk):
         self.progress_bar.grid(row=1, column=0, sticky="ew", padx=14, pady=(0, 10))
         self.progress_bar.set(0)
 
+        # Row 3: Search + Filter + Pagination
         games_filter = ctk.CTkFrame(view, fg_color="transparent")
-        games_filter.grid(row=3, column=0, sticky="ew", padx=24, pady=(0, 6))
+        games_filter.grid(row=3, column=0, sticky="ew", padx=24, pady=(0, 4))
 
         self.games_search_entry = ctk.CTkEntry(
             games_filter,
             placeholder_text=t("games_search_placeholder"),
-            width=260,
+            width=250,
             height=30,
         )
         self.games_search_entry.pack(side="left", padx=(0, 8))
@@ -919,7 +1135,7 @@ class SaveGuardApp(ctk.CTk):
             games_filter,
             variable=self.games_filter_var,
             values=list(self._games_filter_map.keys()),
-            width=110,
+            width=105,
             height=30,
             command=lambda _v: self._reset_games_page_and_render(),
         ).pack(side="left")
@@ -966,10 +1182,282 @@ class SaveGuardApp(ctk.CTk):
         )
         self.games_count_hint.pack(side="right", padx=(0, 12))
 
+        # Row 4: Bulk Selection & Bulk Actions Toolbar
+        bulk_bar = ctk.CTkFrame(view, fg_color="transparent")
+        bulk_bar.grid(row=4, column=0, sticky="ew", padx=24, pady=(0, 6))
+
+        ctk.CTkButton(
+            bulk_bar,
+            text=t("btn_games_select_page"),
+            width=92,
+            height=26,
+            fg_color=COLOR_NEUTRAL_BTN,
+            hover_color=COLOR_NEUTRAL_HOVER,
+            text_color=COLOR_TEXT,
+            font=self._f11,
+            command=self._select_current_page_games,
+        ).pack(side="left", padx=(0, 5))
+
+        ctk.CTkButton(
+            bulk_bar,
+            text=t("btn_games_select_all"),
+            width=88,
+            height=26,
+            fg_color=COLOR_NEUTRAL_BTN,
+            hover_color=COLOR_NEUTRAL_HOVER,
+            text_color=COLOR_TEXT,
+            font=self._f11,
+            command=self._select_all_filtered_games,
+        ).pack(side="left", padx=(0, 5))
+
+        ctk.CTkButton(
+            bulk_bar,
+            text=t("btn_games_clear_sel"),
+            width=74,
+            height=26,
+            fg_color=COLOR_NEUTRAL_BTN,
+            hover_color=COLOR_NEUTRAL_HOVER,
+            text_color=COLOR_TEXT,
+            font=self._f11,
+            command=self._clear_games_selection,
+        ).pack(side="left", padx=(0, 14))
+
+        self.bulk_remove_ignore_btn = ctk.CTkButton(
+            bulk_bar,
+            text=t("btn_bulk_remove_ignore"),
+            height=28,
+            fg_color=COLOR_AMBER,
+            hover_color=COLOR_AMBER_HOVER,
+            font=self._f11b,
+            command=lambda: self._bulk_remove_selected_games(also_ignore=True),
+        )
+        self.bulk_remove_ignore_btn.pack(side="right", padx=(5, 0))
+
+        self.bulk_remove_btn = ctk.CTkButton(
+            bulk_bar,
+            text=t("btn_bulk_remove"),
+            height=28,
+            fg_color=COLOR_DANGER,
+            hover_color=COLOR_DANGER_HOVER,
+            font=self._f11b,
+            command=lambda: self._bulk_remove_selected_games(also_ignore=False),
+        )
+        self.bulk_remove_btn.pack(side="right", padx=5)
+
+        ctk.CTkButton(
+            bulk_bar,
+            text=t("btn_bulk_pause"),
+            width=76,
+            height=28,
+            fg_color=COLOR_NEUTRAL_BTN,
+            hover_color=COLOR_NEUTRAL_HOVER,
+            text_color=COLOR_TEXT,
+            font=self._f11,
+            command=lambda: self._bulk_set_enabled_selected_games(False),
+        ).pack(side="right", padx=3)
+
+        ctk.CTkButton(
+            bulk_bar,
+            text=t("btn_bulk_enable"),
+            width=76,
+            height=28,
+            fg_color=COLOR_NEUTRAL_BTN,
+            hover_color=COLOR_NEUTRAL_HOVER,
+            text_color=COLOR_TEXT,
+            font=self._f11,
+            command=lambda: self._bulk_set_enabled_selected_games(True),
+        ).pack(side="right", padx=3)
+
         self.games_list_frame = ctk.CTkScrollableFrame(view, fg_color="transparent")
-        self.games_list_frame.grid(row=4, column=0, sticky="nsew", padx=20, pady=(0, 18))
+        self.games_list_frame.grid(row=5, column=0, sticky="nsew", padx=20, pady=(0, 18))
         self.games_list_frame.grid_columnconfigure(0, weight=1)
+
+        # Reusable empty-state widgets inside `games_list_frame`
+        self.games_empty_frame = self._create_games_empty_widget(self.games_list_frame)
+        self.games_filter_empty_lbl = ctk.CTkLabel(
+            self.games_list_frame,
+            text=t("games_filter_empty"),
+            text_color=COLOR_MUTED,
+        )
         return view
+
+    def _create_games_empty_widget(self, parent: ctk.CTkScrollableFrame) -> ctk.CTkFrame:
+        empty = ctk.CTkFrame(
+            parent,
+            fg_color=COLOR_CARD,
+            border_width=1,
+            border_color=COLOR_BORDER,
+            corner_radius=12,
+        )
+        ctk.CTkLabel(
+            empty,
+            text=t("empty_games_title"),
+            font=ctk.CTkFont(size=18, weight="bold"),
+            text_color=COLOR_TEXT,
+        ).pack(pady=(28, 6))
+        ctk.CTkLabel(
+            empty,
+            text=t("empty_games_body"),
+            font=self._f12,
+            text_color=COLOR_MUTED,
+        ).pack(pady=(0, 18))
+
+        btn_row = ctk.CTkFrame(empty, fg_color="transparent")
+        btn_row.pack(pady=(0, 28))
+        ctk.CTkButton(
+            btn_row,
+            text=t("btn_auto_scan_recommended"),
+            height=38,
+            width=205,
+            fg_color=COLOR_PRIMARY,
+            hover_color=COLOR_PRIMARY_HOVER,
+            font=self._f12b,
+            command=self._go_to_scanner_and_scan,
+        ).pack(side="left", padx=8)
+        ctk.CTkButton(
+            btn_row,
+            text=t("btn_add_game"),
+            height=38,
+            width=185,
+            fg_color=COLOR_BLUE,
+            hover_color=COLOR_BLUE_HOVER,
+            font=self._f12b,
+            command=self._open_add_game_dialog,
+        ).pack(side="left", padx=8)
+        return empty
+
+    def _ensure_game_card_pool(self) -> None:
+        if self._game_card_slots:
+            return
+        for _ in range(GAMES_PAGE_SIZE):
+            card = ctk.CTkFrame(
+                self.games_list_frame,
+                fg_color=COLOR_CARD,
+                border_width=1,
+                border_color=COLOR_BORDER,
+                corner_radius=8,
+            )
+            card.grid_columnconfigure(3, weight=1)
+
+            select_var = tk.BooleanVar(value=False)
+            switch_var = tk.BooleanVar(value=True)
+
+            select_cb = ctk.CTkCheckBox(card, text="", width=22, variable=select_var)
+            select_cb.grid(row=0, column=0, rowspan=2, padx=(10, 4), pady=12)
+
+            switch = ctk.CTkSwitch(
+                card,
+                text="",
+                width=40,
+                variable=switch_var,
+                progress_color=COLOR_PRIMARY,
+            )
+            switch.grid(row=0, column=1, rowspan=2, padx=(2, 6), pady=12)
+
+            name_lbl = ctk.CTkLabel(
+                card,
+                text="",
+                anchor="w",
+                font=self._f15b,
+                text_color=COLOR_TEXT,
+            )
+            name_lbl.grid(row=0, column=2, sticky="w", padx=(0, 4), pady=(8, 1))
+
+            badge_lbl = ctk.CTkLabel(
+                card,
+                text="",
+                anchor="w",
+                font=self._f12b,
+                text_color=COLOR_MUTED,
+            )
+            badge_lbl.grid(row=0, column=3, sticky="w", padx=(2, 8), pady=(8, 1))
+
+            sub_lbl = ctk.CTkLabel(
+                card,
+                text="",
+                justify="left",
+                anchor="w",
+                font=self._f11,
+                text_color=COLOR_MUTED,
+            )
+            sub_lbl.grid(row=1, column=2, columnspan=2, sticky="ew", padx=(0, 8), pady=(0, 8))
+
+            slot = _GameCardSlot(
+                frame=card,
+                select_var=select_var,
+                select_cb=select_cb,
+                switch_var=switch_var,
+                switch=switch,
+                name_lbl=name_lbl,
+                badge_lbl=badge_lbl,
+                sub_lbl=sub_lbl,
+            )
+            select_cb.configure(command=lambda s=slot: self._on_game_slot_checked(s))
+            switch.configure(command=lambda s=slot: self._on_game_slot_switched(s))
+
+            ctk.CTkButton(
+                card,
+                text=t("btn_backup_one"),
+                width=72,
+                height=28,
+                fg_color=COLOR_PRIMARY,
+                hover_color=COLOR_PRIMARY_HOVER,
+                font=self._f12b,
+                command=lambda s=slot: self._start_backup(game_ids={s.game.id}, force=False) if s.game else None,
+            ).grid(row=0, column=4, rowspan=2, padx=3, pady=8)
+
+            ctk.CTkButton(
+                card,
+                text=t("btn_history"),
+                width=66,
+                height=28,
+                fg_color=COLOR_NEUTRAL_BTN,
+                hover_color=COLOR_NEUTRAL_HOVER,
+                text_color=COLOR_TEXT,
+                font=self._f12,
+                command=lambda s=slot: self._open_history_for_game(s.game.name) if s.game else None,
+            ).grid(row=0, column=5, rowspan=2, padx=3, pady=8)
+
+            ctk.CTkButton(
+                card,
+                text=t("btn_edit"),
+                width=62,
+                height=28,
+                fg_color=COLOR_NEUTRAL_BTN,
+                hover_color=COLOR_NEUTRAL_HOVER,
+                text_color=COLOR_TEXT,
+                font=self._f12,
+                command=lambda s=slot: self._open_edit_game_dialog(s.game) if s.game else None,
+            ).grid(row=0, column=6, rowspan=2, padx=3, pady=8)
+
+            ctk.CTkButton(
+                card,
+                text=t("btn_open"),
+                width=50,
+                height=28,
+                fg_color=COLOR_NEUTRAL_BTN,
+                hover_color=COLOR_NEUTRAL_HOVER,
+                text_color=COLOR_TEXT,
+                font=self._f12,
+                command=lambda s=slot: (
+                    _open_in_explorer(s.game.source_paths[0])
+                    if (s.game and s.game.source_paths)
+                    else None
+                ),
+            ).grid(row=0, column=7, rowspan=2, padx=3, pady=8)
+
+            ctk.CTkButton(
+                card,
+                text=t("btn_delete"),
+                width=54,
+                height=28,
+                fg_color=COLOR_DANGER,
+                hover_color=COLOR_DANGER_HOVER,
+                font=self._f12,
+                command=lambda s=slot: self._delete_game_prompt(s.game) if s.game else None,
+            ).grid(row=0, column=8, rowspan=2, padx=(3, 10), pady=8)
+
+            self._game_card_slots.append(slot)
 
     def _make_kpi_card(self, parent: ctk.CTkFrame, col: int, title: str) -> tuple[ctk.CTkLabel, ctk.CTkLabel]:
         card = ctk.CTkFrame(
@@ -1023,23 +1511,35 @@ class SaveGuardApp(ctk.CTk):
         self._games_page = max(0, self._games_page + delta)
         self._render_games_cards()
 
-    def _format_version_badge(self, counts: dict[str, int] | None) -> tuple[str, str]:
-        if counts is None:
+    def _format_version_badge(self, details: dict[str, tuple[int, int]] | None) -> tuple[str, str]:
+        if details is None:
             return "  [...]", COLOR_MUTED
         ver_parts = []
-        for target_root, cnt in counts.items():
+        any_present = False
+        for target_root, (cnt, pinned_cnt) in details.items():
             drv = Path(target_root).anchor.rstrip("\\") or target_root
-            ver_parts.append(f"{drv} {t('drive_missing') if cnt < 0 else f'{cnt}/{self.config.max_versions}'}")
+            if cnt < 0:
+                ver_parts.append(f"{drv} {t('drive_missing')}")
+            else:
+                if cnt > 0:
+                    any_present = True
+                if pinned_cnt > 0:
+                    unpinned = max(0, cnt - pinned_cnt)
+                    ver_parts.append(f"{drv} {unpinned}/{self.config.max_versions} 📌{pinned_cnt}")
+                else:
+                    ver_parts.append(f"{drv} {cnt}/{self.config.max_versions}")
         text = f"  [{' | '.join(ver_parts)}]"
-        color = COLOR_PRIMARY if any(c > 0 for c in counts.values()) else COLOR_MUTED
-        return text, color
+        return text, (COLOR_PRIMARY if any_present else COLOR_MUTED)
 
-    def _refresh_games_view(self) -> None:
+    def _refresh_games_view(self, *, keep_scroll: bool = False) -> None:
+        valid_ids = {g.id for g in self.config.games}
+        self._selected_game_ids.intersection_update(valid_ids)
         self.state_store.reload()
         self._update_games_kpi_header()
         self._update_target_kpis()
         self._refresh_target_usage_async()
         self._update_scheduler_badges()
+        self._update_games_bulk_buttons()
 
         if not self._busy_backup:
             if self.state_store.last_run_at:
@@ -1053,7 +1553,7 @@ class SaveGuardApp(ctk.CTk):
             else:
                 self.status_label.configure(text=t("status_ready", max_ver=self.config.max_versions))
 
-        self._render_games_cards()
+        self._render_games_cards(keep_scroll=keep_scroll)
 
     def _update_games_kpi_header(self) -> None:
         total_games = len(self.config.games)
@@ -1091,80 +1591,25 @@ class SaveGuardApp(ctk.CTk):
         def _worker():
             engine = BackupEngine(self.config, self.state_store, logger=self.logger)
             usage = engine.get_total_backup_usage()
-            counts_map = {g.id: engine.count_versions_per_target(g) for g in games_snapshot}
+            counts_map = {g.id: engine.count_versions_detail_per_target(g) for g in games_snapshot}
 
             def _apply():
                 self._target_usage_bytes = usage
                 self._game_version_counts = counts_map
                 self._update_target_kpis()
-                for gid, lbl in list(self._game_badge_labels.items()):
-                    if lbl.winfo_exists() and gid in counts_map:
-                        txt, col = self._format_version_badge(counts_map[gid])
-                        lbl.configure(text=txt, text_color=col)
+                for slot in self._game_card_slots[: self._games_packed_count]:
+                    if slot.game and slot.game.id in counts_map and slot.badge_lbl.winfo_exists():
+                        txt, col = self._format_version_badge(counts_map[slot.game.id])
+                        slot.badge_lbl.configure(text=txt, text_color=col)
 
             self._safe_ui(_apply)
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    def _render_games_cards(self) -> None:
-        self._game_title_labels.clear()
-        self._game_badge_labels.clear()
-        for child in self.games_list_frame.winfo_children():
-            child.destroy()
-
-        if not self.config.games:
-            self.games_count_hint.configure(text="")
-            self.games_page_label.configure(text="")
-            self.games_prev_btn.configure(state="disabled")
-            self.games_next_btn.configure(state="disabled")
-            empty = ctk.CTkFrame(
-                self.games_list_frame,
-                fg_color=COLOR_CARD,
-                border_width=1,
-                border_color=COLOR_BORDER,
-                corner_radius=12,
-            )
-            empty.pack(fill="x", padx=4, pady=12)
-            ctk.CTkLabel(
-                empty,
-                text=t("empty_games_title"),
-                font=ctk.CTkFont(size=18, weight="bold"),
-                text_color=COLOR_TEXT,
-            ).pack(pady=(28, 6))
-            ctk.CTkLabel(
-                empty,
-                text=t("empty_games_body"),
-                font=self._f12,
-                text_color=COLOR_MUTED,
-            ).pack(pady=(0, 18))
-
-            btn_row = ctk.CTkFrame(empty, fg_color="transparent")
-            btn_row.pack(pady=(0, 28))
-            ctk.CTkButton(
-                btn_row,
-                text=t("btn_auto_scan_recommended"),
-                height=38,
-                width=205,
-                fg_color=COLOR_PRIMARY,
-                hover_color=COLOR_PRIMARY_HOVER,
-                font=self._f12b,
-                command=self._go_to_scanner_and_scan,
-            ).pack(side="left", padx=8)
-            ctk.CTkButton(
-                btn_row,
-                text=t("btn_add_game"),
-                height=38,
-                width=185,
-                fg_color=COLOR_BLUE,
-                hover_color=COLOR_BLUE_HOVER,
-                font=self._f12b,
-                command=self._open_add_game_dialog,
-            ).pack(side="left", padx=8)
-            return
-
+    def _get_visible_games(self) -> list[GameEntry]:
         q = self.games_search_entry.get().strip().lower()
         mode = self._games_filter_map.get(self.games_filter_var.get(), "all")
-        visible_games: list[GameEntry] = []
+        visible: list[GameEntry] = []
         for g in self.config.games:
             if mode == "active" and not g.enabled:
                 continue
@@ -1172,8 +1617,31 @@ class SaveGuardApp(ctk.CTk):
                 continue
             if q and (q not in g.name.lower() and not any(q in sp.lower() for sp in g.source_paths)):
                 continue
-            visible_games.append(g)
+            visible.append(g)
+        return visible
 
+    def _hide_all_game_slots(self) -> None:
+        for i in range(self._games_packed_count):
+            self._game_card_slots[i].game = None
+            self._game_card_slots[i].frame.pack_forget()
+        self._games_packed_count = 0
+
+    def _render_games_cards(self, *, keep_scroll: bool = False) -> None:
+        self._update_games_bulk_buttons()
+
+        if not self.config.games:
+            self._hide_all_game_slots()
+            self.games_filter_empty_lbl.pack_forget()
+            self.games_count_hint.configure(text="")
+            self.games_page_label.configure(text="")
+            self.games_prev_btn.configure(state="disabled")
+            self.games_next_btn.configure(state="disabled")
+            self.games_empty_frame.pack(fill="x", padx=4, pady=12)
+            return
+
+        self.games_empty_frame.pack_forget()
+
+        visible_games = self._get_visible_games()
         total_visible = len(visible_games)
         total_pages = max(1, (total_visible + GAMES_PAGE_SIZE - 1) // GAMES_PAGE_SIZE)
         self._games_page = min(self._games_page, total_pages - 1)
@@ -1186,143 +1654,178 @@ class SaveGuardApp(ctk.CTk):
         self.games_next_btn.configure(state="normal" if (self._games_page + 1) < total_pages else "disabled")
 
         if not page_games:
-            ctk.CTkLabel(
-                self.games_list_frame,
-                text=t("games_filter_empty"),
-                text_color=COLOR_MUTED,
-            ).pack(pady=28)
+            self._hide_all_game_slots()
+            self.games_filter_empty_lbl.configure(text=t("games_filter_empty"))
+            self.games_filter_empty_lbl.pack(pady=28)
             return
 
-        for game in page_games:
-            self._render_game_card(game)
-        self._scroll_to_top(self.games_list_frame)
+        self.games_filter_empty_lbl.pack_forget()
+        self._ensure_game_card_pool()
 
-    def _render_game_card(self, game: GameEntry) -> None:
-        card = ctk.CTkFrame(
-            self.games_list_frame,
-            fg_color=COLOR_CARD,
-            border_width=1,
-            border_color=COLOR_BORDER,
-            corner_radius=8,
-        )
-        card.pack(fill="x", padx=4, pady=4)
-        card.grid_columnconfigure(2, weight=1)
+        need_k = len(page_games)
+        prev_k = self._games_packed_count
 
-        switch_var = tk.BooleanVar(value=game.enabled)
-        ctk.CTkSwitch(
-            card,
-            text="",
-            width=42,
-            variable=switch_var,
-            progress_color=COLOR_PRIMARY,
-            command=lambda g=game, v=switch_var: self._toggle_game_enabled(g, v.get()),
-        ).grid(row=0, column=0, rowspan=2, padx=(12, 6), pady=12)
+        # Configure active slots in-place without recreating widgets
+        for idx, game in enumerate(page_games):
+            slot = self._game_card_slots[idx]
+            slot.updating = True
+            slot.game = game
+            slot.select_var.set(game.id in self._selected_game_ids)
+            slot.switch_var.set(game.enabled)
+            slot.updating = False
 
-        name_lbl = ctk.CTkLabel(
-            card,
-            text=game.name,
-            anchor="w",
-            font=self._f15b,
-            text_color=COLOR_TEXT if game.enabled else COLOR_MUTED,
-        )
-        name_lbl.grid(row=0, column=1, sticky="w", padx=(0, 4), pady=(8, 1))
-        self._game_title_labels[game.id] = name_lbl
+            slot.name_lbl.configure(
+                text=game.name,
+                text_color=COLOR_TEXT if game.enabled else COLOR_MUTED,
+            )
+            badge_txt, badge_col = self._format_version_badge(self._game_version_counts.get(game.id))
+            slot.badge_lbl.configure(text=badge_txt, text_color=badge_col)
 
-        badge_txt, badge_col = self._format_version_badge(self._game_version_counts.get(game.id))
-        badge_lbl = ctk.CTkLabel(
-            card,
-            text=badge_txt,
-            anchor="w",
-            font=self._f12b,
-            text_color=badge_col,
-        )
-        badge_lbl.grid(row=0, column=2, sticky="w", padx=(2, 8), pady=(8, 1))
-        self._game_badge_labels[game.id] = badge_lbl
+            last_bk = _short_iso(self.state_store.get_game_last_backup(game.id))
+            paths_preview = " ; ".join(game.source_paths)
+            if len(paths_preview) > 92:
+                paths_preview = paths_preview[:89] + "..."
+            sub_text = f"{t('card_source', paths=paths_preview)}\n{t('card_last_backup', time=last_bk)}"
+            if game.notes:
+                sub_text += t("card_note", note=game.notes)
+            slot.sub_lbl.configure(text=sub_text)
 
-        last_bk = _short_iso(self.state_store.get_game_last_backup(game.id))
-        paths_preview = " ; ".join(game.source_paths)
-        if len(paths_preview) > 95:
-            paths_preview = paths_preview[:92] + "..."
-        sub_text = f"{t('card_source', paths=paths_preview)}\n{t('card_last_backup', time=last_bk)}"
-        if game.notes:
-            sub_text += t("card_note", note=game.notes)
-        ctk.CTkLabel(
-            card,
-            text=sub_text,
-            justify="left",
-            anchor="w",
-            font=self._f11,
-            text_color=COLOR_MUTED,
-        ).grid(row=1, column=1, columnspan=2, sticky="ew", padx=(0, 8), pady=(0, 8))
+        # Only pack/unpack the difference between `prev_k` and `need_k`
+        if need_k > prev_k:
+            for idx in range(prev_k, need_k):
+                self._game_card_slots[idx].frame.pack(fill="x", padx=4, pady=4)
+        elif need_k < prev_k:
+            for idx in range(need_k, prev_k):
+                self._game_card_slots[idx].game = None
+                self._game_card_slots[idx].frame.pack_forget()
+        self._games_packed_count = need_k
 
-        ctk.CTkButton(
-            card,
-            text=t("btn_backup_one"),
-            width=72,
-            height=28,
-            fg_color=COLOR_PRIMARY,
-            hover_color=COLOR_PRIMARY_HOVER,
-            font=self._f12b,
-            command=lambda gid=game.id: self._start_backup(game_ids={gid}, force=False),
-        ).grid(row=0, column=3, rowspan=2, padx=3, pady=8)
+        if not keep_scroll:
+            self._scroll_to_top(self.games_list_frame)
 
-        ctk.CTkButton(
-            card,
-            text=t("btn_history"),
-            width=66,
-            height=28,
-            fg_color=COLOR_NEUTRAL_BTN,
-            hover_color=COLOR_NEUTRAL_HOVER,
-            text_color=COLOR_TEXT,
-            font=self._f12,
-            command=lambda gname=game.name: self._open_history_for_game(gname),
-        ).grid(row=0, column=4, rowspan=2, padx=3, pady=8)
+    def _on_game_slot_checked(self, slot: _GameCardSlot) -> None:
+        if slot.updating or slot.game is None:
+            return
+        if slot.select_var.get():
+            self._selected_game_ids.add(slot.game.id)
+        else:
+            self._selected_game_ids.discard(slot.game.id)
+        self._update_games_bulk_buttons()
 
-        ctk.CTkButton(
-            card,
-            text=t("btn_edit"),
-            width=62,
-            height=28,
-            fg_color=COLOR_NEUTRAL_BTN,
-            hover_color=COLOR_NEUTRAL_HOVER,
-            text_color=COLOR_TEXT,
-            font=self._f12,
-            command=lambda g=game: self._open_edit_game_dialog(g),
-        ).grid(row=0, column=5, rowspan=2, padx=3, pady=8)
-
-        first_src = game.source_paths[0] if game.source_paths else ""
-        ctk.CTkButton(
-            card,
-            text=t("btn_open"),
-            width=50,
-            height=28,
-            fg_color=COLOR_NEUTRAL_BTN,
-            hover_color=COLOR_NEUTRAL_HOVER,
-            text_color=COLOR_TEXT,
-            font=self._f12,
-            command=lambda p=first_src: _open_in_explorer(p) if p else None,
-        ).grid(row=0, column=6, rowspan=2, padx=3, pady=8)
-
-        ctk.CTkButton(
-            card,
-            text=t("btn_delete"),
-            width=54,
-            height=28,
-            fg_color=COLOR_DANGER,
-            hover_color=COLOR_DANGER_HOVER,
-            font=self._f12,
-            command=lambda g=game: self._delete_game(g),
-        ).grid(row=0, column=7, rowspan=2, padx=(3, 10), pady=8)
-
-    def _toggle_game_enabled(self, game: GameEntry, enabled: bool) -> None:
-        game.enabled = enabled
+    def _on_game_slot_switched(self, slot: _GameCardSlot) -> None:
+        if slot.updating or slot.game is None:
+            return
+        enabled = bool(slot.switch_var.get())
+        slot.game.enabled = enabled
         self.config_manager.save(self.config)
         self._update_games_kpi_header()
-        lbl = self._game_title_labels.get(game.id)
-        if lbl is not None and lbl.winfo_exists():
-            lbl.configure(text_color=COLOR_TEXT if enabled else COLOR_MUTED)
+        slot.name_lbl.configure(text_color=COLOR_TEXT if enabled else COLOR_MUTED)
         if self._games_filter_map.get(self.games_filter_var.get(), "all") != "all":
-            self._render_games_cards()
+            self._render_games_cards(keep_scroll=True)
+
+    def _update_games_bulk_buttons(self) -> None:
+        cnt = len(self._selected_game_ids)
+        if cnt > 0:
+            self.bulk_remove_btn.configure(text=t("btn_bulk_remove_n", count=cnt))
+            self.bulk_remove_ignore_btn.configure(text=t("btn_bulk_remove_ignore_n", count=cnt))
+        else:
+            self.bulk_remove_btn.configure(text=t("btn_bulk_remove"))
+            self.bulk_remove_ignore_btn.configure(text=t("btn_bulk_remove_ignore"))
+
+    def _sync_visible_game_checkboxes(self) -> None:
+        for slot in self._game_card_slots[: self._games_packed_count]:
+            if slot.game is not None:
+                slot.updating = True
+                slot.select_var.set(slot.game.id in self._selected_game_ids)
+                slot.updating = False
+        self._update_games_bulk_buttons()
+
+    def _select_current_page_games(self) -> None:
+        for slot in self._game_card_slots[: self._games_packed_count]:
+            if slot.game is not None:
+                self._selected_game_ids.add(slot.game.id)
+        self._sync_visible_game_checkboxes()
+
+    def _select_all_filtered_games(self) -> None:
+        for g in self._get_visible_games():
+            self._selected_game_ids.add(g.id)
+        self._sync_visible_game_checkboxes()
+
+    def _clear_games_selection(self) -> None:
+        self._selected_game_ids.clear()
+        self._sync_visible_game_checkboxes()
+
+    def _bulk_set_enabled_selected_games(self, enabled: bool) -> None:
+        if not self._selected_game_ids:
+            messagebox.showinfo(t("no_selection_title"), t("no_games_selected_body"), parent=self)
+            return
+        changed = False
+        for g in self.config.games:
+            if g.id in self._selected_game_ids and g.enabled != enabled:
+                g.enabled = enabled
+                changed = True
+        if changed:
+            self.config_manager.save(self.config)
+            self._update_games_kpi_header()
+            self._render_games_cards(keep_scroll=True)
+
+    def _remove_games_internal(self, target_games: list[GameEntry], *, also_ignore: bool) -> None:
+        if not target_games:
+            return
+        remove_ids = {g.id for g in target_games}
+        existing_ignored_norms = {os.path.normcase(os.path.normpath(p)) for p in self.config.ignored_scan_paths}
+
+        if also_ignore:
+            for g in target_games:
+                for sp in g.source_paths:
+                    norm = os.path.normcase(os.path.normpath(sp))
+                    if norm not in existing_ignored_norms:
+                        existing_ignored_norms.add(norm)
+                        self.config.ignored_scan_paths.append(os.path.normpath(sp))
+
+        self.config.games = [g for g in self.config.games if g.id not in remove_ids]
+        self.config_manager.save(self.config)
+
+        for gid in remove_ids:
+            self.state_store.remove_game(gid)
+            self._selected_game_ids.discard(gid)
+
+        names_str = ", ".join(g.name for g in target_games[:5])
+        self.logger.info(
+            "Removed %d game(s) (also_ignore=%s): %s",
+            len(target_games),
+            also_ignore,
+            names_str,
+        )
+        self._refresh_games_view(keep_scroll=True)
+
+    def _delete_game_prompt(self, game: GameEntry) -> None:
+        RemoveGameDialog(
+            self,
+            [game],
+            on_confirm=lambda also_ignore: self._remove_games_internal([game], also_ignore=also_ignore),
+        )
+
+    def _bulk_remove_selected_games(self, *, also_ignore: bool) -> None:
+        if not self._selected_game_ids:
+            messagebox.showinfo(t("no_selection_title"), t("no_games_selected_body"), parent=self)
+            return
+        targets = [g for g in self.config.games if g.id in self._selected_game_ids]
+        if not targets:
+            return
+        if also_ignore:
+            # Direct confirmation with RemoveGameDialog pre-focused or simple single click via dialog
+            RemoveGameDialog(
+                self,
+                targets,
+                on_confirm=lambda ig: self._remove_games_internal(targets, also_ignore=ig),
+            )
+        else:
+            RemoveGameDialog(
+                self,
+                targets,
+                on_confirm=lambda ig: self._remove_games_internal(targets, also_ignore=ig),
+            )
 
     def _open_add_game_dialog(self) -> None:
         def _on_saved(new_game: GameEntry) -> None:
@@ -1352,7 +1855,7 @@ class SaveGuardApp(ctk.CTk):
                 if not ok and rename_msg:
                     messagebox.showwarning(t("rename_warning_title"), rename_msg, parent=self)
             self.logger.info("Game updated: %s", updated.name)
-            self._refresh_games_view()
+            self._refresh_games_view(keep_scroll=True)
 
         GameEditorDialog(
             self,
@@ -1360,20 +1863,6 @@ class SaveGuardApp(ctk.CTk):
             size_warning_mb=self.config.size_warning_mb,
             on_save=_on_saved,
         )
-
-    def _delete_game(self, game: GameEntry) -> None:
-        ok = messagebox.askyesno(
-            t("delete_game_title"),
-            t("delete_game_body", name=game.name),
-            parent=self,
-        )
-        if not ok:
-            return
-        self.config.games = [g for g in self.config.games if g.id != game.id]
-        self.config_manager.save(self.config)
-        self.state_store.remove_game(game.id)
-        self.logger.info("Game removed from list: %s", game.name)
-        self._refresh_games_view()
 
     def _start_backup(self, *, game_ids: set[str] | None = None, force: bool = False) -> None:
         if self._busy_backup or self._busy_restore:
@@ -1436,7 +1925,7 @@ class SaveGuardApp(ctk.CTk):
             errors=len(errors),
         )
         self.status_label.configure(text=summary)
-        self._refresh_games_view()
+        self._refresh_games_view(keep_scroll=True)
 
         if errors:
             err_lines = []
@@ -1619,6 +2108,14 @@ class SaveGuardApp(ctk.CTk):
         self.scan_results_frame.grid(row=3, column=0, sticky="nsew", padx=20, pady=(0, 6))
         self.scan_results_frame.grid_columnconfigure(0, weight=1)
 
+        self.scan_empty_label = ctk.CTkLabel(
+            self.scan_results_frame,
+            text=t("scanner_empty"),
+            text_color=COLOR_MUTED,
+            font=self._f12,
+        )
+        self.scan_empty_label.pack(pady=36)
+
         scan_footer = ctk.CTkFrame(view, fg_color="transparent")
         scan_footer.grid(row=4, column=0, sticky="ew", padx=24, pady=(0, 14))
 
@@ -1668,6 +2165,100 @@ class SaveGuardApp(ctk.CTk):
         self.scan_prev_btn.pack(side="right")
         return view
 
+    def _ensure_scan_card_pool(self) -> None:
+        if self._scan_card_slots:
+            return
+        for _ in range(SCAN_PAGE_SIZE):
+            card = ctk.CTkFrame(
+                self.scan_results_frame,
+                fg_color=COLOR_CARD,
+                border_width=1,
+                border_color=COLOR_BORDER,
+                corner_radius=8,
+            )
+            card.grid_columnconfigure(1, weight=1)
+
+            check_var = tk.BooleanVar(value=False)
+            cb = ctk.CTkCheckBox(card, text="", width=24, variable=check_var)
+            cb.grid(row=0, column=0, rowspan=2, padx=(10, 6), pady=8)
+
+            title_lbl = ctk.CTkLabel(
+                card,
+                text="",
+                anchor="w",
+                font=self._f14b,
+                text_color=COLOR_TEXT,
+            )
+            title_lbl.grid(row=0, column=1, sticky="ew", padx=(0, 8), pady=(7, 1))
+
+            sub_lbl = ctk.CTkLabel(
+                card,
+                text="",
+                justify="left",
+                anchor="w",
+                font=self._f11,
+                text_color=COLOR_MUTED,
+            )
+            sub_lbl.grid(row=1, column=1, sticky="ew", padx=(0, 8), pady=(0, 7))
+
+            action_btn = ctk.CTkButton(
+                card,
+                text=t("btn_ignore"),
+                width=74,
+                height=28,
+                fg_color=COLOR_AMBER,
+                hover_color=COLOR_AMBER_HOVER,
+                font=self._f12,
+            )
+            action_btn.grid(row=0, column=2, rowspan=2, padx=(4, 4), pady=8)
+
+            slot = _ScanCardSlot(
+                frame=card,
+                check_var=check_var,
+                checkbox=cb,
+                title_lbl=title_lbl,
+                sub_lbl=sub_lbl,
+                action_btn=action_btn,
+            )
+            cb.configure(command=lambda s=slot: self._on_scan_slot_checked(s))
+            action_btn.configure(command=lambda s=slot: self._on_scan_slot_action(s))
+
+            ctk.CTkButton(
+                card,
+                text=t("btn_open_folder"),
+                width=90,
+                height=28,
+                fg_color=COLOR_NEUTRAL_BTN,
+                hover_color=COLOR_NEUTRAL_HOVER,
+                text_color=COLOR_TEXT,
+                font=self._f12,
+                command=lambda s=slot: _open_in_explorer(s.cand.path) if s.cand else None,
+            ).grid(row=0, column=3, rowspan=2, padx=(2, 10), pady=8)
+
+            self._scan_card_slots.append(slot)
+
+    def _on_scan_slot_checked(self, slot: _ScanCardSlot) -> None:
+        if slot.updating or slot.cand is None:
+            return
+        if slot.cand.already_added or slot.cand.ignored:
+            slot.updating = True
+            slot.check_var.set(False)
+            slot.updating = False
+            return
+        if slot.check_var.get():
+            self._selected_scan_paths.add(slot.cand.path)
+        else:
+            self._selected_scan_paths.discard(slot.cand.path)
+        self._update_scan_selection_counts()
+
+    def _on_scan_slot_action(self, slot: _ScanCardSlot) -> None:
+        if slot.cand is None:
+            return
+        if slot.cand.ignored:
+            self._unignore_scan_candidate(slot.cand)
+        elif not slot.cand.already_added:
+            self._ignore_scan_candidate(slot.cand)
+
     def _on_scan_search_key(self, _event=None) -> None:
         if self._scan_search_after_id is not None:
             try:
@@ -1704,6 +2295,7 @@ class SaveGuardApp(ctk.CTk):
                 self.config.games,
                 ignored_paths=self.config.ignored_scan_paths,
                 size_warning_mb=self.config.size_warning_mb,
+                cache_dir=self.config_manager.data_dir,
                 progress_cb=_cb,
             )
             self._safe_ui(lambda: self._on_scan_finished(found))
@@ -1740,19 +2332,21 @@ class SaveGuardApp(ctk.CTk):
                 cnorm = os.path.normcase(os.path.normpath(str(Path(cand.path).resolve())))
             except OSError:
                 cnorm = os.path.normcase(os.path.normpath(cand.path))
-            cand.already_added = cnorm in existing_norms
+            cand.already_added = cnorm in existing_norms or any(
+                paths_overlap(cnorm, ep) for ep in existing_norms
+            )
             cand.ignored = cnorm in ignored_norms
-            if (cand.already_added or cand.ignored) and cand.path in self._scan_check_vars:
-                self._scan_check_vars[cand.path].set(False)
+            if cand.already_added or cand.ignored:
+                self._selected_scan_paths.discard(cand.path)
 
-        self._update_ignored_counter_and_render()
+        self._update_ignored_counter_and_render(keep_scroll=True)
 
     def _on_scan_finished(self, candidates: list[ScanCandidate]) -> None:
         self._busy_scan = False
         self.scan_btn.configure(state="normal", text=t("btn_scan_pc"))
         self._scan_candidates = candidates
         self._scan_page = 0
-        self._scan_check_vars = {c.path: tk.BooleanVar(value=False) for c in candidates}
+        self._selected_scan_paths.clear()
         self._update_scan_counters_only()
         self._render_scan_results()
 
@@ -1760,7 +2354,9 @@ class SaveGuardApp(ctk.CTk):
         ignored_cnt = sum(1 for c in self._scan_candidates if c.ignored)
         new_cnt = sum(1 for c in self._scan_candidates if not c.already_added and not c.ignored)
         added_cnt = sum(1 for c in self._scan_candidates if c.already_added)
-        online_cnt = sum(1 for c in self._scan_candidates if c.likely_online and not c.ignored and not c.already_added)
+        online_cnt = sum(
+            1 for c in self._scan_candidates if c.likely_online and not c.ignored and not c.already_added
+        )
         self.show_ignored_cb.configure(text=t("cb_show_ignored", count=ignored_cnt))
         self.hide_online_cb.configure(text=t("cb_hide_online", count=online_cnt))
         self.scan_status_label.configure(
@@ -1797,10 +2393,7 @@ class SaveGuardApp(ctk.CTk):
         selected_cnt = sum(
             1
             for c in self._scan_candidates
-            if not c.already_added
-            and not c.ignored
-            and self._scan_check_vars.get(c.path) is not None
-            and self._scan_check_vars[c.path].get()
+            if not c.already_added and not c.ignored and c.path in self._selected_scan_paths
         )
         if selected_cnt > 0:
             self.add_selected_btn.configure(text=t("btn_add_selected_n", count=selected_cnt))
@@ -1809,21 +2402,20 @@ class SaveGuardApp(ctk.CTk):
             self.add_selected_btn.configure(text=t("btn_add_selected"))
             self.ignore_selected_btn.configure(text=t("btn_ignore_selected"))
 
-    def _render_scan_results(self) -> None:
-        self._scan_card_widgets.clear()
-        for w in self.scan_results_frame.winfo_children():
-            w.destroy()
+    def _hide_all_scan_slots(self) -> None:
+        for i in range(self._scan_packed_count):
+            self._scan_card_slots[i].cand = None
+            self._scan_card_slots[i].frame.pack_forget()
+        self._scan_packed_count = 0
 
+    def _render_scan_results(self, *, keep_scroll: bool = False) -> None:
         if not self._scan_candidates:
+            self._hide_all_scan_slots()
             self.scan_page_label.configure(text="")
             self.scan_prev_btn.configure(state="disabled")
             self.scan_next_btn.configure(state="disabled")
-            ctk.CTkLabel(
-                self.scan_results_frame,
-                text=t("scanner_empty"),
-                text_color=COLOR_MUTED,
-                font=self._f12,
-            ).pack(pady=36)
+            self.scan_empty_label.configure(text=t("scanner_empty"))
+            self.scan_empty_label.pack(pady=36)
             self._update_scan_selection_counts()
             return
 
@@ -1839,39 +2431,28 @@ class SaveGuardApp(ctk.CTk):
         self.scan_next_btn.configure(state="normal" if (self._scan_page + 1) < total_pages else "disabled")
 
         if not filtered:
-            ctk.CTkLabel(
-                self.scan_results_frame,
-                text=t("scanner_filter_empty"),
-                text_color=COLOR_MUTED,
-            ).pack(pady=28)
+            self._hide_all_scan_slots()
+            self.scan_empty_label.configure(text=t("scanner_filter_empty"))
+            self.scan_empty_label.pack(pady=28)
             self._update_scan_selection_counts()
             return
 
+        self.scan_empty_label.pack_forget()
+        self._ensure_scan_card_pool()
+
         start = self._scan_page * SCAN_PAGE_SIZE
         displayed = filtered[start : start + SCAN_PAGE_SIZE]
+        need_k = len(displayed)
+        prev_k = self._scan_packed_count
 
-        for cand in displayed:
-            card = ctk.CTkFrame(
-                self.scan_results_frame,
-                fg_color=COLOR_CARD,
-                border_width=1,
-                border_color=COLOR_BORDER,
-                corner_radius=8,
-            )
-            card.pack(fill="x", padx=4, pady=3)
-            card.grid_columnconfigure(1, weight=1)
-            self._scan_card_widgets[cand.path] = card
-
-            var = self._scan_check_vars.setdefault(cand.path, tk.BooleanVar(value=False))
+        for idx, cand in enumerate(displayed):
+            slot = self._scan_card_slots[idx]
             cb_disabled = cand.already_added or cand.ignored
-            ctk.CTkCheckBox(
-                card,
-                text="",
-                width=24,
-                variable=var,
-                state="disabled" if cb_disabled else "normal",
-                command=self._update_scan_selection_counts,
-            ).grid(row=0, column=0, rowspan=2, padx=(10, 6), pady=8)
+            slot.updating = True
+            slot.cand = cand
+            slot.check_var.set((not cb_disabled) and (cand.path in self._selected_scan_paths))
+            slot.updating = False
+            slot.checkbox.configure(state="disabled" if cb_disabled else "normal")
 
             tags = [f"[{localize_category(cand.category)}]"]
             title_color = COLOR_MUTED if cb_disabled else COLOR_TEXT
@@ -1886,96 +2467,96 @@ class SaveGuardApp(ctk.CTk):
                     tags.append(t("tag_large"))
 
             title_text = f"{cand.name}   {'  '.join(tags)}"
-            ctk.CTkLabel(
-                card,
+            slot.title_lbl.configure(
                 text=title_text,
-                anchor="w",
-                font=self._f14b,
-                text_color=COLOR_AMBER if (not cb_disabled and (cand.likely_online or cand.is_large)) else title_color,
-            ).grid(row=0, column=1, sticky="ew", padx=(0, 8), pady=(7, 1))
-
-            dt_str = datetime.fromtimestamp(cand.last_modified).strftime("%Y-%m-%d %H:%M") if cand.last_modified else "-"
-            sub = t(
-                "scanner_item_sub",
-                path=cand.path,
-                files=cand.file_count,
-                size=format_bytes(cand.total_bytes),
-                date=dt_str,
+                text_color=COLOR_AMBER
+                if (not cb_disabled and (cand.likely_online or cand.is_large))
+                else title_color,
             )
-            ctk.CTkLabel(
-                card,
-                text=sub,
-                justify="left",
-                anchor="w",
-                font=self._f11,
-                text_color=COLOR_MUTED,
-            ).grid(row=1, column=1, sticky="ew", padx=(0, 8), pady=(0, 7))
+
+            dt_str = (
+                datetime.fromtimestamp(cand.last_modified).strftime("%Y-%m-%d %H:%M")
+                if cand.last_modified
+                else "-"
+            )
+            slot.sub_lbl.configure(
+                text=t(
+                    "scanner_item_sub",
+                    path=cand.path,
+                    files=cand.file_count,
+                    size=format_bytes(cand.total_bytes),
+                    date=dt_str,
+                )
+            )
 
             if cand.ignored:
-                ctk.CTkButton(
-                    card,
+                slot.action_btn.configure(
                     text=t("btn_unignore"),
-                    width=74,
-                    height=28,
                     fg_color=COLOR_PRIMARY,
                     hover_color=COLOR_PRIMARY_HOVER,
-                    font=self._f12b,
-                    command=lambda c=cand: self._unignore_scan_candidate(c),
-                ).grid(row=0, column=2, rowspan=2, padx=(4, 4), pady=8)
-            elif not cand.already_added:
-                ctk.CTkButton(
-                    card,
+                )
+                if not slot.action_visible:
+                    slot.action_btn.grid(row=0, column=2, rowspan=2, padx=(4, 4), pady=8)
+                    slot.action_visible = True
+            elif cand.already_added:
+                if slot.action_visible:
+                    slot.action_btn.grid_remove()
+                    slot.action_visible = False
+            else:
+                slot.action_btn.configure(
                     text=t("btn_ignore"),
-                    width=70,
-                    height=28,
                     fg_color=COLOR_AMBER,
                     hover_color=COLOR_AMBER_HOVER,
-                    font=self._f12,
-                    command=lambda c=cand: self._ignore_scan_candidate(c),
-                ).grid(row=0, column=2, rowspan=2, padx=(4, 4), pady=8)
+                )
+                if not slot.action_visible:
+                    slot.action_btn.grid(row=0, column=2, rowspan=2, padx=(4, 4), pady=8)
+                    slot.action_visible = True
 
-            ctk.CTkButton(
-                card,
-                text=t("btn_open_folder"),
-                width=90,
-                height=28,
-                fg_color=COLOR_NEUTRAL_BTN,
-                hover_color=COLOR_NEUTRAL_HOVER,
-                text_color=COLOR_TEXT,
-                font=self._f12,
-                command=lambda p=cand.path: _open_in_explorer(p),
-            ).grid(row=0, column=3, rowspan=2, padx=(2, 10), pady=8)
+        if need_k > prev_k:
+            for idx in range(prev_k, need_k):
+                self._scan_card_slots[idx].frame.pack(fill="x", padx=4, pady=3)
+        elif need_k < prev_k:
+            for idx in range(need_k, prev_k):
+                self._scan_card_slots[idx].cand = None
+                self._scan_card_slots[idx].frame.pack_forget()
+        self._scan_packed_count = need_k
 
-        self._scroll_to_top(self.scan_results_frame)
+        if not keep_scroll:
+            self._scroll_to_top(self.scan_results_frame)
+        self._update_scan_selection_counts()
+
+    def _sync_visible_scan_checkboxes(self) -> None:
+        for slot in self._scan_card_slots[: self._scan_packed_count]:
+            if slot.cand is not None:
+                disabled = slot.cand.already_added or slot.cand.ignored
+                slot.updating = True
+                slot.check_var.set((not disabled) and (slot.cand.path in self._selected_scan_paths))
+                slot.updating = False
         self._update_scan_selection_counts()
 
     def _select_all_visible_candidates(self) -> None:
         for cand in self._get_filtered_scan_candidates():
             if not cand.already_added and not cand.ignored:
-                var = self._scan_check_vars.setdefault(cand.path, tk.BooleanVar(value=False))
-                var.set(True)
-        self._update_scan_selection_counts()
+                self._selected_scan_paths.add(cand.path)
+        self._sync_visible_scan_checkboxes()
 
     def _select_non_online_candidates(self) -> None:
-        self._clear_scan_selection()
+        self._selected_scan_paths.clear()
         for cand in self._get_filtered_scan_candidates():
             if not cand.already_added and not cand.ignored and not cand.likely_online and not cand.is_large:
-                var = self._scan_check_vars.setdefault(cand.path, tk.BooleanVar(value=False))
-                var.set(True)
-        self._update_scan_selection_counts()
+                self._selected_scan_paths.add(cand.path)
+        self._sync_visible_scan_checkboxes()
 
     def _select_online_only_candidates(self) -> None:
-        self._clear_scan_selection()
+        self._selected_scan_paths.clear()
         for cand in self._get_filtered_scan_candidates():
             if not cand.already_added and not cand.ignored and cand.likely_online:
-                var = self._scan_check_vars.setdefault(cand.path, tk.BooleanVar(value=False))
-                var.set(True)
-        self._update_scan_selection_counts()
+                self._selected_scan_paths.add(cand.path)
+        self._sync_visible_scan_checkboxes()
 
     def _clear_scan_selection(self) -> None:
-        for var in self._scan_check_vars.values():
-            var.set(False)
-        self._update_scan_selection_counts()
+        self._selected_scan_paths.clear()
+        self._sync_visible_scan_checkboxes()
 
     def _ignore_scan_candidate(self, cand: ScanCandidate) -> None:
         norm = os.path.normcase(os.path.normpath(cand.path))
@@ -1985,37 +2566,20 @@ class SaveGuardApp(ctk.CTk):
             self.config_manager.save(self.config)
             self.logger.info("Game ignored from scan: %s (%s)", cand.name, cand.path)
         cand.ignored = True
-        if cand.path in self._scan_check_vars:
-            self._scan_check_vars[cand.path].set(False)
-
-        if not self.show_ignored_var.get():
-            card = self._scan_card_widgets.pop(cand.path, None)
-            if card is not None and card.winfo_exists():
-                card.destroy()
-            self._update_scan_counters_only()
-            filtered = self._get_filtered_scan_candidates()
-            total = len(filtered)
-            total_pages = max(1, (total + SCAN_PAGE_SIZE - 1) // SCAN_PAGE_SIZE)
-            self._scan_page = min(self._scan_page, total_pages - 1)
-            self.scan_page_label.configure(
-                text=t("page_full", cur=self._scan_page + 1, total=total_pages, count=total)
-            )
-            if not self._scan_card_widgets:
-                self._render_scan_results()
-            return
-
-        self._update_ignored_counter_and_render()
+        self._selected_scan_paths.discard(cand.path)
+        self._update_ignored_counter_and_render(keep_scroll=True)
 
     def _unignore_scan_candidate(self, cand: ScanCandidate) -> None:
         target_norm = os.path.normcase(os.path.normpath(cand.path))
         self.config.ignored_scan_paths = [
-            p for p in self.config.ignored_scan_paths
+            p
+            for p in self.config.ignored_scan_paths
             if os.path.normcase(os.path.normpath(p)) != target_norm
         ]
         self.config_manager.save(self.config)
         self.logger.info("Game removed from ignore list: %s", cand.name)
         cand.ignored = False
-        self._update_ignored_counter_and_render()
+        self._update_ignored_counter_and_render(keep_scroll=True)
 
     def _ignore_selected_scan_candidates(self) -> None:
         ignored_now = 0
@@ -2023,25 +2587,24 @@ class SaveGuardApp(ctk.CTk):
         for cand in self._scan_candidates:
             if cand.ignored or cand.already_added:
                 continue
-            var = self._scan_check_vars.get(cand.path)
-            if var and var.get():
+            if cand.path in self._selected_scan_paths:
                 norm = os.path.normcase(os.path.normpath(cand.path))
                 if norm not in existing_norms:
                     self.config.ignored_scan_paths.append(os.path.normpath(cand.path))
                     existing_norms.add(norm)
                 cand.ignored = True
-                var.set(False)
+                self._selected_scan_paths.discard(cand.path)
                 ignored_now += 1
         if ignored_now == 0:
             messagebox.showinfo(t("no_selection_title"), t("no_selection_ignore_body"), parent=self)
             return
         self.config_manager.save(self.config)
         self.logger.info("%d game(s) permanently ignored from scan.", ignored_now)
-        self._update_ignored_counter_and_render()
+        self._update_ignored_counter_and_render(keep_scroll=True)
 
-    def _update_ignored_counter_and_render(self) -> None:
+    def _update_ignored_counter_and_render(self, *, keep_scroll: bool = False) -> None:
         self._update_scan_counters_only()
-        self._render_scan_results()
+        self._render_scan_results(keep_scroll=keep_scroll)
 
     def _unique_game_name(self, base_name: str, category: str = "") -> str:
         taken = {sanitize_folder_name(g.name).lower() for g in self.config.games}
@@ -2063,8 +2626,7 @@ class SaveGuardApp(ctk.CTk):
         for cand in self._scan_candidates:
             if cand.already_added or cand.ignored:
                 continue
-            var = self._scan_check_vars.get(cand.path)
-            if var and var.get():
+            if cand.path in self._selected_scan_paths:
                 unique_name = self._unique_game_name(cand.name, cand.category)
                 self.config.games.append(
                     GameEntry(
@@ -2075,7 +2637,7 @@ class SaveGuardApp(ctk.CTk):
                     )
                 )
                 cand.already_added = True
-                var.set(False)
+                self._selected_scan_paths.discard(cand.path)
                 added += 1
 
         if added == 0:
@@ -2084,7 +2646,7 @@ class SaveGuardApp(ctk.CTk):
 
         self.config_manager.save(self.config)
         self.logger.info("Added %d game(s) from auto-scan.", added)
-        self._update_ignored_counter_and_render()
+        self._update_ignored_counter_and_render(keep_scroll=True)
         messagebox.showinfo(t("games_added_title"), t("games_added_body", count=added), parent=self)
 
     # --------------------------------------------------------- History View
@@ -2203,8 +2765,8 @@ class SaveGuardApp(ctk.CTk):
             card = ctk.CTkFrame(
                 self.history_list_frame,
                 fg_color=COLOR_CARD,
-                border_width=1,
-                border_color=COLOR_BORDER,
+                border_width=2 if ver.pinned else 1,
+                border_color=COLOR_AMBER if ver.pinned else COLOR_BORDER,
                 corner_radius=10,
             )
             card.pack(fill="x", padx=4, pady=5)
@@ -2223,15 +2785,26 @@ class SaveGuardApp(ctk.CTk):
                 font=self._f12b,
             ).grid(row=0, column=0, rowspan=2, padx=(14, 12), pady=12)
 
-            short_hash = ver.content_hash[:10] if ver.content_hash else "—"
+            title_txt = t(
+                "history_ver_title",
+                ver=ver.version_name,
+                files=ver.file_count,
+                size=format_bytes(ver.total_bytes),
+            )
+            if ver.pinned:
+                title_txt = f"{t('badge_pinned')}   •   {title_txt}"
+            if ver.note:
+                title_txt += t("history_ver_note", note=ver.note)
+
             ctk.CTkLabel(
                 card,
-                text=t("history_ver_title", ver=ver.version_name, files=ver.file_count, size=format_bytes(ver.total_bytes)),
+                text=title_txt,
                 anchor="w",
                 font=self._f14b,
-                text_color=COLOR_TEXT,
+                text_color=COLOR_AMBER if ver.pinned else COLOR_TEXT,
             ).grid(row=0, column=1, sticky="ew", pady=(10, 2))
 
+            short_hash = ver.content_hash[:10] if ver.content_hash else "—"
             ctk.CTkLabel(
                 card,
                 text=t("history_ver_sub", path=ver.version_path, hash=short_hash),
@@ -2239,6 +2812,30 @@ class SaveGuardApp(ctk.CTk):
                 font=self._f11,
                 text_color=COLOR_MUTED,
             ).grid(row=1, column=1, sticky="ew", pady=(0, 10))
+
+            ctk.CTkButton(
+                card,
+                text=t("btn_unpin") if ver.pinned else t("btn_pin"),
+                width=82,
+                height=30,
+                fg_color=COLOR_PRIMARY if ver.pinned else COLOR_NEUTRAL_BTN,
+                hover_color=COLOR_PRIMARY_HOVER if ver.pinned else COLOR_NEUTRAL_HOVER,
+                text_color="#ffffff" if ver.pinned else COLOR_TEXT,
+                font=self._f12b if ver.pinned else self._f12,
+                command=lambda v=ver: self._toggle_version_pin(v),
+            ).grid(row=0, column=2, rowspan=2, padx=3, pady=10)
+
+            ctk.CTkButton(
+                card,
+                text=t("btn_note"),
+                width=64,
+                height=30,
+                fg_color=COLOR_NEUTRAL_BTN,
+                hover_color=COLOR_NEUTRAL_HOVER,
+                text_color=COLOR_TEXT,
+                font=self._f12,
+                command=lambda v=ver: self._open_version_note_dialog(v),
+            ).grid(row=0, column=3, rowspan=2, padx=3, pady=10)
 
             ctk.CTkButton(
                 card,
@@ -2250,7 +2847,7 @@ class SaveGuardApp(ctk.CTk):
                 text_color=COLOR_TEXT,
                 font=self._f12,
                 command=lambda p=ver.version_path: _open_in_explorer(p),
-            ).grid(row=0, column=2, rowspan=2, padx=(6, 4), pady=10)
+            ).grid(row=0, column=4, rowspan=2, padx=3, pady=10)
 
             ctk.CTkButton(
                 card,
@@ -2261,7 +2858,47 @@ class SaveGuardApp(ctk.CTk):
                 hover_color=COLOR_AMBER_HOVER,
                 font=self._f12b,
                 command=lambda v=ver: self._restore_version_prompt(v),
-            ).grid(row=0, column=3, rowspan=2, padx=(4, 12), pady=10)
+            ).grid(row=0, column=5, rowspan=2, padx=(3, 12), pady=10)
+
+    def _toggle_version_pin(self, version: VersionInfo) -> None:
+        engine = BackupEngine(self.config, self.state_store, logger=self.logger)
+        new_pin = not version.pinned
+        engine.update_version_metadata(
+            version.version_path,
+            pinned=new_pin,
+            sync_across_targets=True,
+            game_name=version.game_name,
+        )
+        self.logger.info(
+            "[%s] Version %s %s",
+            version.game_name,
+            version.version_name,
+            "pinned" if new_pin else "unpinned",
+        )
+        self._render_history_versions()
+        self._refresh_target_usage_async()
+
+    def _open_version_note_dialog(self, version: VersionInfo) -> None:
+        def _on_saved(pinned: bool, note: str) -> None:
+            engine = BackupEngine(self.config, self.state_store, logger=self.logger)
+            engine.update_version_metadata(
+                version.version_path,
+                pinned=pinned,
+                note=note,
+                sync_across_targets=True,
+                game_name=version.game_name,
+            )
+            self.logger.info(
+                "[%s] Version %s updated (pinned=%s, note=%r)",
+                version.game_name,
+                version.version_name,
+                pinned,
+                note,
+            )
+            self._render_history_versions()
+            self._refresh_target_usage_async()
+
+        VersionNoteDialog(self, version, on_save=_on_saved)
 
     def _restore_version_prompt(self, version: VersionInfo) -> None:
         if self._busy_restore or self._busy_backup:
@@ -2432,7 +3069,7 @@ class SaveGuardApp(ctk.CTk):
         self.targets_container = ctk.CTkFrame(targets_card, fg_color="transparent")
         self.targets_container.pack(fill="x", padx=16, pady=(0, 14))
 
-        # Section 3: Versioning, Filters, Notifications & Language
+        # Section 3: Versioning, Filters, Hardlinks, Notifications & Language
         gen_card = ctk.CTkFrame(
             scroll,
             fg_color=COLOR_CARD,
@@ -2503,6 +3140,14 @@ class SaveGuardApp(ctk.CTk):
         self.global_excludes_entry = ctk.CTkEntry(gen_card, height=34)
         self.global_excludes_entry.pack(fill="x", padx=16, pady=(0, 10))
 
+        self.use_hardlinks_var = tk.BooleanVar(value=True)
+        ctk.CTkSwitch(
+            gen_card,
+            text=t("sw_use_hardlinks"),
+            variable=self.use_hardlinks_var,
+            progress_color=COLOR_PRIMARY,
+        ).pack(anchor="w", padx=16, pady=4)
+
         self.notify_var = tk.BooleanVar(value=True)
         ctk.CTkSwitch(
             gen_card,
@@ -2551,7 +3196,67 @@ class SaveGuardApp(ctk.CTk):
             command=self._change_language,
         ).pack(side="left", padx=10)
 
-        # Section 4: Ignored / Excluded Games from Auto-Scan
+        # Section 4: Portable Profile Export / Import
+        profile_card = ctk.CTkFrame(
+            scroll,
+            fg_color=COLOR_CARD,
+            border_width=1,
+            border_color=COLOR_BORDER,
+            corner_radius=12,
+        )
+        profile_card.pack(fill="x", padx=4, pady=(0, 12))
+
+        ctk.CTkLabel(
+            profile_card,
+            text=t("profile_card_title"),
+            font=ctk.CTkFont(size=16, weight="bold"),
+            text_color=COLOR_TEXT,
+        ).pack(anchor="w", padx=16, pady=(14, 4))
+        ctk.CTkLabel(
+            profile_card,
+            text=t("profile_card_desc"),
+            justify="left",
+            anchor="w",
+            wraplength=850,
+            font=self._f12,
+            text_color=COLOR_MUTED,
+        ).pack(anchor="w", padx=16, pady=(0, 10))
+
+        prof_btns = ctk.CTkFrame(profile_card, fg_color="transparent")
+        prof_btns.pack(fill="x", padx=16, pady=(0, 14))
+
+        ctk.CTkButton(
+            prof_btns,
+            text=t("btn_export_profile"),
+            height=34,
+            fg_color=COLOR_BLUE,
+            hover_color=COLOR_BLUE_HOVER,
+            font=self._f12b,
+            command=self._export_profile_dialog,
+        ).pack(side="left", padx=(0, 8))
+
+        ctk.CTkButton(
+            prof_btns,
+            text=t("btn_import_profile"),
+            height=34,
+            fg_color=COLOR_PRIMARY,
+            hover_color=COLOR_PRIMARY_HOVER,
+            font=self._f12b,
+            command=lambda: self._import_profile_dialog(merge=True),
+        ).pack(side="left", padx=(0, 8))
+
+        ctk.CTkButton(
+            prof_btns,
+            text=t("btn_import_replace"),
+            height=34,
+            fg_color=COLOR_NEUTRAL_BTN,
+            hover_color=COLOR_NEUTRAL_HOVER,
+            text_color=COLOR_TEXT,
+            font=self._f12,
+            command=lambda: self._import_profile_dialog(merge=False),
+        ).pack(side="left")
+
+        # Section 5: Ignored / Excluded Games from Auto-Scan
         ignored_card = ctk.CTkFrame(
             scroll,
             fg_color=COLOR_CARD,
@@ -2620,6 +3325,7 @@ class SaveGuardApp(ctk.CTk):
         self.global_excludes_entry.delete(0, "end")
         self.global_excludes_entry.insert(0, ", ".join(self.config.global_exclude_patterns))
 
+        self.use_hardlinks_var.set(self.config.use_hardlinks)
         self.notify_var.set(self.config.show_notifications)
         self.silent_unchanged_var.set(self.config.silent_when_unchanged)
         self.theme_var.set(self.config.appearance_mode)
@@ -2627,6 +3333,74 @@ class SaveGuardApp(ctk.CTk):
 
         self._render_target_rows(self.config.backup_targets)
         self._render_ignored_rows()
+
+    def _export_profile_dialog(self) -> None:
+        default_name = f"SaveGuard_Profile_{datetime.now().strftime('%Y-%m-%d')}.json"
+        chosen = filedialog.asksaveasfilename(
+            parent=self,
+            title=t("dialog_export_profile"),
+            initialfile=default_name,
+            defaultextension=".json",
+            filetypes=[("JSON Profile", "*.json")],
+        )
+        if not chosen:
+            return
+        try:
+            payload = export_portable_profile(self.config, chosen)
+            self.logger.info("Portable profile exported to: %s", chosen)
+            messagebox.showinfo(
+                t("profile_exported_title"),
+                t(
+                    "profile_exported_body",
+                    games=len(payload.get("games", [])),
+                    ignored=len(payload.get("ignored_scan_paths", [])),
+                    path=chosen,
+                ),
+                parent=self,
+            )
+        except Exception as exc:
+            messagebox.showerror(t("msg_error"), str(exc), parent=self)
+
+    def _import_profile_dialog(self, *, merge: bool = True) -> None:
+        if not merge:
+            ok = messagebox.askyesno(
+                t("btn_import_replace"),
+                t("profile_import_replace_confirm"),
+                parent=self,
+            )
+            if not ok:
+                return
+
+        chosen = filedialog.askopenfilename(
+            parent=self,
+            title=t("dialog_import_profile"),
+            filetypes=[("JSON Profile", "*.json")],
+        )
+        if not chosen:
+            return
+        try:
+            added_games, added_ignored = import_portable_profile(
+                self.config,
+                chosen,
+                merge=merge,
+                import_settings=not merge,
+            )
+            self.config_manager.save(self.config)
+            self.logger.info(
+                "Portable profile imported (merge=%s): +%d games, +%d ignored",
+                merge,
+                added_games,
+                added_ignored,
+            )
+            self._populate_settings_form()
+            self._refresh_games_view()
+            messagebox.showinfo(
+                t("profile_imported_title"),
+                t("profile_imported_body", games=added_games, ignored=added_ignored),
+                parent=self,
+            )
+        except Exception as exc:
+            messagebox.showerror(t("msg_error"), str(exc), parent=self)
 
     def _render_ignored_rows(self) -> None:
         for w in self.ignored_container.winfo_children():
@@ -2676,7 +3450,8 @@ class SaveGuardApp(ctk.CTk):
     def _remove_ignored_path(self, path_str: str) -> None:
         target_norm = os.path.normcase(os.path.normpath(path_str))
         self.config.ignored_scan_paths = [
-            p for p in self.config.ignored_scan_paths
+            p
+            for p in self.config.ignored_scan_paths
             if os.path.normcase(os.path.normpath(p)) != target_norm
         ]
         self.config_manager.save(self.config)
@@ -2798,6 +3573,7 @@ class SaveGuardApp(ctk.CTk):
         self.config.size_warning_mb = size_warn
         self.config.min_free_space_mb = min_free
         self.config.global_exclude_patterns = excludes
+        self.config.use_hardlinks = bool(self.use_hardlinks_var.get())
         self.config.show_notifications = self.notify_var.get()
         self.config.silent_when_unchanged = self.silent_unchanged_var.get()
         self.config.appearance_mode = self.theme_var.get()

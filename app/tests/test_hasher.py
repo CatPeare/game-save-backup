@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from src.hasher import scan_sources, should_exclude
+from src.hasher import compute_snapshot_digest, scan_sources, should_exclude
 
 
 def test_should_exclude_patterns():
@@ -67,3 +67,29 @@ def test_locked_file_retries_once_then_succeeds(tmp_path: Path, monkeypatch):
     snap = scan_sources([str(save_file)], retry_delay=0.01)
     assert attempts["count"] == 2
     assert snap.file_count == 1
+
+
+def test_stat_signature_and_deferred_digest_zero_reads(tmp_path: Path, monkeypatch):
+    save_dir = tmp_path / "FastCheckSaves"
+    save_dir.mkdir()
+    f1 = save_dir / "slot1.sav"
+    f1.write_bytes(b"payload_alpha")
+
+    full_snap = scan_sources([str(save_dir)], compute_hash=True)
+    assert full_snap.digest
+    assert full_snap.stat_signature
+    assert full_snap.files[0].file_hash
+
+    # Verify compute_hash=False does NOT open any file for reading
+    def forbid_open(*args, **kwargs):
+        raise AssertionError("open() should not be called during stat-only scan")
+
+    monkeypatch.setattr("builtins.open", forbid_open)
+    fast_snap = scan_sources([str(save_dir)], compute_hash=False)
+    assert fast_snap.digest == ""
+    assert fast_snap.stat_signature == full_snap.stat_signature
+
+    monkeypatch.undo()
+    computed = compute_snapshot_digest(fast_snap)
+    assert computed == full_snap.digest
+    assert fast_snap.files[0].file_hash == full_snap.files[0].file_hash

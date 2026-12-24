@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 import json
 import logging
 from logging.handlers import RotatingFileHandler
@@ -13,7 +14,7 @@ from typing import Any
 import uuid
 
 from .i18n import t
-from .models import AppConfig
+from .models import AppConfig, GameEntry
 
 
 if getattr(sys, "frozen", False):
@@ -206,6 +207,35 @@ class StateStore:
     def save(self) -> None:
         atomic_write_json(self.state_path, self._data)
 
+    def get_cached_digest(self, game_id: str, stat_signature: str) -> str | None:
+        """Return cached SHA-256 content digest if the game's file stat signature matches."""
+        if not stat_signature:
+            return None
+        game_rec = self._data.get("games", {}).get(game_id)
+        if not isinstance(game_rec, dict):
+            return None
+        if game_rec.get("last_stat_sig") == stat_signature:
+            cached = game_rec.get("last_content_hash")
+            if isinstance(cached, str) and cached:
+                return cached
+        return None
+
+    def set_cached_digest(
+        self,
+        game_id: str,
+        game_name: str,
+        stat_signature: str,
+        content_hash: str,
+    ) -> None:
+        """Store the latest stat signature and matching content SHA-256 for fast pre-checks."""
+        if not stat_signature or not content_hash:
+            return
+        games = self._data.setdefault("games", {})
+        game_rec = games.setdefault(game_id, {"name": game_name, "targets": {}})
+        game_rec["name"] = game_name
+        game_rec["last_stat_sig"] = stat_signature
+        game_rec["last_content_hash"] = content_hash
+
     def get_target_state(self, game_id: str, target_root: str) -> dict[str, Any] | None:
         games = self._data.get("games", {})
         game_rec = games.get(game_id)
@@ -228,10 +258,14 @@ class StateStore:
         backed_up_at: str,
         file_count: int,
         total_bytes: int,
+        stat_signature: str = "",
     ) -> None:
         games = self._data.setdefault("games", {})
         game_rec = games.setdefault(game_id, {"name": game_name, "targets": {}})
         game_rec["name"] = game_name
+        if stat_signature and content_hash:
+            game_rec["last_stat_sig"] = stat_signature
+            game_rec["last_content_hash"] = content_hash
         targets = game_rec.setdefault("targets", {})
         key = normalize_target_key(target_root)
         targets[key] = {
@@ -351,3 +385,267 @@ def clear_log_file(logger: logging.Logger, log_path: Path) -> None:
     finally:
         for h in matched_handlers:
             h.release()
+
+
+PORTABLE_PROFILE_FORMAT = "saveguard_portable_profile"
+
+
+def get_default_portable_roots() -> dict[str, Path]:
+    """Resolve current PC's canonical folders for portable token substitution."""
+    from .scanner import _KNOWN_FOLDER_GUIDS, _get_known_folder, find_steam_root
+
+    home = Path.home()
+    docs = _get_known_folder(_KNOWN_FOLDER_GUIDS["documents"]) or (home / "Documents")
+    saved_games = _get_known_folder(_KNOWN_FOLDER_GUIDS["saved_games"]) or (home / "Saved Games")
+    local = (
+        _get_known_folder(_KNOWN_FOLDER_GUIDS["local"])
+        or (Path(os.environ["LOCALAPPDATA"]) if os.environ.get("LOCALAPPDATA") else (home / "AppData" / "Local"))
+    )
+    locallow = _get_known_folder(_KNOWN_FOLDER_GUIDS["locallow"]) or (home / "AppData" / "LocalLow")
+    roaming = (
+        _get_known_folder(_KNOWN_FOLDER_GUIDS["roaming"])
+        or (Path(os.environ["APPDATA"]) if os.environ.get("APPDATA") else (home / "AppData" / "Roaming"))
+    )
+
+    mapping: dict[str, Path] = {
+        "%SAVEDGAMES%": saved_games,
+        "%DOCUMENTS%": docs,
+        "%LOCALLOW%": locallow,
+        "%LOCALAPPDATA%": local,
+        "%APPDATA%": roaming,
+        "%USERPROFILE%": home,
+    }
+    steam = find_steam_root()
+    if steam is not None:
+        mapping["%STEAM%"] = steam
+    return mapping
+
+
+def portabilize_path(raw_path: str, roots_override: dict[str, Path] | None = None) -> str:
+    """Convert an absolute machine-specific path into a `%TOKEN%\\...` portable template."""
+    cleaned = raw_path.strip()
+    if not cleaned:
+        return cleaned
+    # Already starts with a portable token
+    if cleaned.startswith("%") and "%" in cleaned[1:]:
+        return cleaned
+
+    roots = roots_override if roots_override is not None else get_default_portable_roots()
+    expanded = os.path.normpath(os.path.expandvars(os.path.expanduser(cleaned)))
+    target_parts = Path(expanded).parts
+    target_lower = [p.lower() for p in target_parts]
+
+    # Sort tokens by longest path prefix first so %LOCALLOW% wins over %USERPROFILE%
+    ordered_roots = sorted(
+        roots.items(),
+        key=lambda kv: len(Path(os.path.normpath(str(kv[1]))).parts),
+        reverse=True,
+    )
+    for token, root_path in ordered_roots:
+        root_norm = Path(os.path.normpath(str(root_path)))
+        root_parts = root_norm.parts
+        if not root_parts or len(target_parts) < len(root_parts):
+            continue
+        if target_lower[: len(root_parts)] == [p.lower() for p in root_parts]:
+            rel_parts = target_parts[len(root_parts) :]
+            return f"{token}\\" + "\\".join(rel_parts) if rel_parts else token
+
+    return expanded
+
+
+def expand_portable_path(portable_path: str, roots_override: dict[str, Path] | None = None) -> str:
+    """Expand a `%TOKEN%\\...` portable path template into a local path on the current PC."""
+    cleaned = portable_path.strip()
+    if not cleaned:
+        return cleaned
+
+    roots = roots_override if roots_override is not None else get_default_portable_roots()
+    normalized_sep = cleaned.replace("/", "\\")
+
+    for token, root_path in roots.items():
+        tok_low = token.lower()
+        low = normalized_sep.lower()
+        if low == tok_low:
+            return os.path.normpath(str(root_path))
+        if low.startswith(tok_low + "\\"):
+            suffix = normalized_sep[len(token) + 1 :]
+            candidate = Path(os.path.normpath(str(root_path))) / suffix
+            if tok_low == "%steam%":
+                candidate = _adapt_steam_userdata_id(Path(root_path), candidate)
+            return os.path.normpath(str(candidate))
+
+    return os.path.normpath(os.path.expandvars(os.path.expanduser(normalized_sep)))
+
+
+def _adapt_steam_userdata_id(steam_root: Path, candidate: Path) -> Path:
+    """If `<steam>/userdata/<old_id>/<appid>` is missing and this PC has a single Steam user, adapt `<id>`."""
+    try:
+        rel = candidate.relative_to(steam_root)
+    except ValueError:
+        return candidate
+    parts = rel.parts
+    if len(parts) >= 3 and parts[0].lower() == "userdata" and parts[1].isdigit():
+        userdata_dir = steam_root / "userdata"
+        if not (userdata_dir / parts[1]).exists() and userdata_dir.exists():
+            try:
+                user_dirs = [d for d in userdata_dir.iterdir() if d.is_dir() and d.name.isdigit()]
+            except OSError:
+                user_dirs = []
+            if len(user_dirs) == 1:
+                adapted = userdata_dir / user_dirs[0].name / Path(*parts[2:])
+                if adapted.exists():
+                    return adapted
+    return candidate
+
+
+def export_portable_profile(
+    config: AppConfig,
+    dest_path: Path | str,
+    *,
+    roots_override: dict[str, Path] | None = None,
+) -> dict[str, Any]:
+    """Export games, ignore list, and portable preferences using `%TOKEN%` path templates."""
+    portable_games = []
+    for g in config.games:
+        portable_games.append(
+            {
+                "id": g.id,
+                "name": g.name,
+                "source_paths": [portabilize_path(sp, roots_override) for sp in g.source_paths],
+                "enabled": g.enabled,
+                "exclude_patterns": list(g.exclude_patterns),
+                "notes": g.notes,
+            }
+        )
+
+    payload: dict[str, Any] = {
+        "format": PORTABLE_PROFILE_FORMAT,
+        "format_version": 1,
+        "exported_at": datetime.now().isoformat(timespec="seconds"),
+        "settings": {
+            "keep_old_versions": int(config.keep_old_versions),
+            "startup_delay_minutes": int(config.startup_delay_minutes),
+            "repeat_interval_hours": int(config.repeat_interval_hours),
+            "size_warning_mb": int(config.size_warning_mb),
+            "min_free_space_mb": int(config.min_free_space_mb),
+            "use_hardlinks": bool(config.use_hardlinks),
+            "global_exclude_patterns": list(config.global_exclude_patterns),
+            "show_notifications": bool(config.show_notifications),
+            "silent_when_unchanged": bool(config.silent_when_unchanged),
+            "appearance_mode": config.appearance_mode,
+            "language": config.language,
+        },
+        "ignored_scan_paths": [portabilize_path(p, roots_override) for p in config.ignored_scan_paths],
+        "games": portable_games,
+    }
+    atomic_write_json(Path(dest_path), payload)
+    return payload
+
+
+def import_portable_profile(
+    config: AppConfig,
+    src_path: Path | str,
+    *,
+    merge: bool = True,
+    import_settings: bool = False,
+    roots_override: dict[str, Path] | None = None,
+) -> tuple[int, int]:
+    """Import a portable SaveGuard profile into `config`, adapting paths to the current PC.
+
+    Returns `(added_games_count, added_ignored_paths_count)`.
+    """
+    from .backup_engine import paths_overlap
+
+    raw_text = Path(src_path).read_text(encoding="utf-8")
+    data = json.loads(raw_text)
+    if not isinstance(data, dict) or ("games" not in data and "ignored_scan_paths" not in data):
+        raise ValueError(t("err_invalid_profile"))
+
+    if import_settings and isinstance(data.get("settings"), dict):
+        s = data["settings"]
+        config.keep_old_versions = max(0, int(s.get("keep_old_versions", config.keep_old_versions)))
+        config.startup_delay_minutes = max(1, int(s.get("startup_delay_minutes", config.startup_delay_minutes)))
+        config.repeat_interval_hours = max(0, int(s.get("repeat_interval_hours", config.repeat_interval_hours)))
+        config.size_warning_mb = max(1, int(s.get("size_warning_mb", config.size_warning_mb)))
+        config.min_free_space_mb = max(0, int(s.get("min_free_space_mb", config.min_free_space_mb)))
+        config.use_hardlinks = bool(s.get("use_hardlinks", config.use_hardlinks))
+        if isinstance(s.get("global_exclude_patterns"), list):
+            config.global_exclude_patterns = [
+                str(p).strip() for p in s["global_exclude_patterns"] if str(p).strip()
+            ]
+        config.show_notifications = bool(s.get("show_notifications", config.show_notifications))
+        config.silent_when_unchanged = bool(s.get("silent_when_unchanged", config.silent_when_unchanged))
+
+    if not merge:
+        config.games.clear()
+        config.ignored_scan_paths.clear()
+
+    existing_source_norms: set[str] = {
+        os.path.normcase(os.path.normpath(sp))
+        for g in config.games
+        for sp in g.source_paths
+    }
+    taken_safe_names: set[str] = {sanitize_folder_name(g.name).lower() for g in config.games}
+
+    added_games = 0
+    for raw_game in data.get("games") or []:
+        if not isinstance(raw_game, dict):
+            continue
+        parsed = GameEntry.from_dict(raw_game)
+        if not parsed.name or not parsed.source_paths:
+            continue
+        expanded_paths = [
+            expand_portable_path(sp, roots_override)
+            for sp in parsed.source_paths
+            if sp.strip()
+        ]
+        # Filter out any path that overlaps a configured backup target
+        safe_paths = [
+            ep
+            for ep in expanded_paths
+            if not any(paths_overlap(ep, tgt) for tgt in config.backup_targets)
+        ]
+        if not safe_paths:
+            continue
+        if merge and all(os.path.normcase(os.path.normpath(ep)) in existing_source_norms for ep in safe_paths):
+            continue
+
+        final_name = parsed.name
+        if sanitize_folder_name(final_name).lower() in taken_safe_names:
+            for idx in range(2, 100):
+                cand_name = f"{parsed.name} ({idx})"
+                if sanitize_folder_name(cand_name).lower() not in taken_safe_names:
+                    final_name = cand_name
+                    break
+
+        taken_safe_names.add(sanitize_folder_name(final_name).lower())
+        for ep in safe_paths:
+            existing_source_norms.add(os.path.normcase(os.path.normpath(ep)))
+
+        config.games.append(
+            GameEntry(
+                id=uuid.uuid4().hex[:12] if any(g.id == parsed.id for g in config.games) else parsed.id,
+                name=final_name,
+                source_paths=safe_paths,
+                enabled=parsed.enabled,
+                exclude_patterns=parsed.exclude_patterns,
+                notes=parsed.notes,
+            )
+        )
+        added_games += 1
+
+    existing_ignored_norms: set[str] = {
+        os.path.normcase(os.path.normpath(p)) for p in config.ignored_scan_paths
+    }
+    added_ignored = 0
+    for raw_ig in data.get("ignored_scan_paths") or []:
+        if not isinstance(raw_ig, str) or not raw_ig.strip():
+            continue
+        expanded_ig = expand_portable_path(raw_ig, roots_override)
+        norm_ig = os.path.normcase(os.path.normpath(expanded_ig))
+        if norm_ig not in existing_ignored_norms:
+            existing_ignored_norms.add(norm_ig)
+            config.ignored_scan_paths.append(expanded_ig)
+            added_ignored += 1
+
+    return added_games, added_ignored

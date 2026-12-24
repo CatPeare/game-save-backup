@@ -314,3 +314,106 @@ def test_restore_respects_backup_lock(tmp_path: Path):
         res = engine.restore_version(ver)
         assert res.success is False
         assert "running" in res.message.lower() or "çalışıyor" in res.message.lower()
+
+
+def test_fast_stat_precheck_skips_file_reads_when_unchanged(tmp_path: Path, monkeypatch):
+    cfg, state, engine, target_c, target_d = _make_engine(tmp_path)
+    src_dir = tmp_path / "Orig" / "Cyberpunk"
+    src_dir.mkdir(parents=True)
+    save_f = src_dir / "autosave.dat"
+    save_f.write_bytes(b"big_payload_v1" * 100)
+
+    game = GameEntry(name="Cyberpunk 2077", source_paths=[str(src_dir)])
+    cfg.games.append(game)
+
+    res1 = engine.backup_game(game)
+    assert res1.any_backed_up is True
+
+    # Block opening the save file to prove the 2nd check uses stat_signature without reading bytes
+    real_open = open
+
+    def guard_open(file, mode="r", *args, **kwargs):
+        if "autosave.dat" in str(file) and "b" in mode:
+            raise AssertionError("Save file bytes should not be read when stat_signature matches!")
+        return real_open(file, mode, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.open", guard_open)
+    res2 = engine.backup_game(game, force=False)
+    assert res2.all_unchanged is True
+    assert res2.content_hash == res1.content_hash
+
+
+def test_ntfs_hardlink_deduplication_and_physical_usage(tmp_path: Path):
+    cfg, state, engine, target_c, target_d = _make_engine(tmp_path)
+    cfg.use_hardlinks = True
+
+    src_dir = tmp_path / "Orig" / "BigRPG"
+    src_dir.mkdir(parents=True)
+    unchanged_blob = src_dir / "world_static.bin"
+    active_slot = src_dir / "slot_latest.sav"
+    unchanged_blob.write_bytes(b"U" * 65536)
+    active_slot.write_bytes(b"slot_v1")
+
+    game = GameEntry(name="BigRPG", source_paths=[str(src_dir)])
+    cfg.games.append(game)
+
+    res1 = engine.backup_game(game)
+    assert all(o.status == "backed_up" for o in res1.outcomes)
+
+    # Modify ONLY active_slot; world_static.bin stays identical
+    active_slot.write_bytes(b"slot_v2_updated")
+    res2 = engine.backup_game(game)
+    assert all(o.status == "backed_up" for o in res2.outcomes)
+    assert all(o.hardlinked_count == 1 for o in res2.outcomes)
+
+    v1_blob = Path(res1.outcomes[0].version_path) / "BigRPG" / "world_static.bin"
+    v2_blob = Path(res2.outcomes[0].version_path) / "BigRPG" / "world_static.bin"
+    st1 = os.stat(v1_blob)
+    st2 = os.stat(v2_blob)
+    if st1.st_ino and st2.st_ino:
+        assert st1.st_ino == st2.st_ino
+        assert st2.st_nlink >= 2
+
+    # Physical usage must NOT double-count the 64 KB hardlinked world_static.bin
+    usage_c = engine.get_total_backup_usage()[str(target_c)]
+    assert usage_c < (65536 * 2)
+
+
+def test_pinned_version_survives_pruning_and_syncs_notes(tmp_path: Path):
+    cfg, state, engine, target_c, target_d = _make_engine(tmp_path, keep_old_versions=2)  # max_versions = 3
+    src_dir = tmp_path / "Orig" / "BossGame"
+    src_dir.mkdir(parents=True)
+    save_f = src_dir / "hero.sav"
+
+    game = GameEntry(name="BossGame", source_paths=[str(src_dir)])
+    cfg.games.append(game)
+
+    save_f.write_bytes(b"before_final_boss")
+    r1 = engine.backup_game(game)
+    v1_c_path = r1.outcomes[0].version_path
+    assert v1_c_path is not None
+
+    # Pin v1 and attach milestone note across both C: and D:
+    updated_dirs = engine.update_version_metadata(
+        v1_c_path,
+        pinned=True,
+        note="Before Final Boss",
+        sync_across_targets=True,
+        game_name=game.name,
+    )
+    assert len(updated_dirs) == 2
+
+    # Create 5 newer unpinned backups -> rolling window keeps 3 unpinned + 1 pinned = 4 total
+    for idx in range(2, 7):
+        save_f.write_bytes(f"after_boss_{idx}".encode("utf-8"))
+        engine.backup_game(game)
+
+    details = engine.count_versions_detail_per_target(game)
+    assert details[str(target_c)] == (4, 1)
+    assert details[str(target_d)] == (4, 1)
+
+    c_versions = [v for v in engine.list_versions(game) if v.target_root == str(target_c)]
+    pinned_vers = [v for v in c_versions if v.pinned]
+    assert len(pinned_vers) == 1
+    assert pinned_vers[0].note == "Before Final Boss"
+    assert (Path(pinned_vers[0].version_path) / "BossGame" / "hero.sav").read_bytes() == b"before_final_boss"

@@ -1,4 +1,4 @@
-"""Deterministic content hashing and exclusion filtering for game save folders."""
+"""Deterministic content hashing, fast stat signatures, and exclusion filtering for game save folders."""
 
 from __future__ import annotations
 
@@ -25,17 +25,20 @@ class SnapshotFile:
     abs_path: Path
     rel_path: Path  # Relative inside the source root (or filename for single-file source)
     size: int
+    mtime_ns: int = 0
+    file_hash: str = ""
 
 
 @dataclass
 class SourceSnapshot:
-    """Point-in-time inventory and SHA-256 fingerprint of a game's save path(s)."""
+    """Point-in-time inventory, stat fingerprint, and SHA-256 digest of a game's save path(s)."""
 
     existing_sources: list[Path]
     missing_sources: list[str]
     files: list[SnapshotFile]
     digest: str
     total_bytes: int
+    stat_signature: str = ""
 
     @property
     def file_count(self) -> int:
@@ -62,24 +65,28 @@ def should_exclude(rel_path: Path, patterns: Sequence[str]) -> bool:
     return False
 
 
-def _hash_file_with_retry(
+def _stream_file_into_hashers(
     abs_path: Path,
-    hasher: "hashlib._Hash",
+    aggregate_hasher: "hashlib._Hash | None" = None,
     *,
     retry_delay: float = 2.0,
-) -> None:
-    """Read and feed a file into `hasher`, retrying once if momentarily locked by a game."""
+) -> tuple["hashlib._Hash | None", str]:
+    """Stream file bytes once into `aggregate_hasher` (cloned for retry safety) and per-file SHA-256."""
     long_p = win_long_path(abs_path)
     last_err: Exception | None = None
     for attempt in range(2):
+        agg_next = aggregate_hasher.copy() if aggregate_hasher is not None else None
+        file_hasher = hashlib.sha256()
         try:
             with open(long_p, "rb") as fh:
                 while True:
                     chunk = fh.read(HASH_CHUNK_SIZE)
                     if not chunk:
                         break
-                    hasher.update(chunk)
-            return
+                    file_hasher.update(chunk)
+                    if agg_next is not None:
+                        agg_next.update(chunk)
+            return agg_next, file_hasher.hexdigest()
         except PermissionError as exc:
             last_err = exc
             if attempt == 0 and retry_delay > 0:
@@ -90,6 +97,44 @@ def _hash_file_with_retry(
             raise FileNotFoundError(t("err_file_vanished", name=abs_path.name)) from exc
     if last_err:
         raise last_err
+    return aggregate_hasher, ""
+
+
+def compute_file_sha256(abs_path: Path, *, retry_delay: float = 0.0) -> str:
+    """Compute SHA-256 hex digest of a single file on disk."""
+    _, file_digest = _stream_file_into_hashers(abs_path, None, retry_delay=retry_delay)
+    return file_digest
+
+
+def compute_snapshot_digest(snapshot: SourceSnapshot, *, retry_delay: float = 2.0) -> str:
+    """Compute deterministic aggregate SHA-256 and per-file SHA-256 digests for `snapshot`."""
+    hasher = hashlib.sha256()
+    for sf in snapshot.files:
+        header = f"{sf.source_index}|{sf.rel_path.as_posix().lower()}|{sf.size}\n".encode("utf-8")
+        hasher.update(header)
+        updated_hasher, file_digest = _stream_file_into_hashers(
+            sf.abs_path,
+            hasher,
+            retry_delay=retry_delay,
+        )
+        assert updated_hasher is not None
+        hasher = updated_hasher
+        sf.file_hash = file_digest
+        hasher.update(b"\n")
+    snapshot.digest = hasher.hexdigest()
+    return snapshot.digest
+
+
+def _compute_stat_signature(missing_sources: Sequence[str], files: Sequence[SnapshotFile]) -> str:
+    """Compute a fast metadata-only fingerprint over paths, file sizes, and nanosecond mtimes."""
+    sig = hashlib.sha256()
+    for ms in missing_sources:
+        sig.update(f"MISS|{ms.lower()}\n".encode("utf-8"))
+    for sf in files:
+        sig.update(
+            f"{sf.source_index}|{sf.rel_path.as_posix().lower()}|{sf.size}|{sf.mtime_ns}\n".encode("utf-8")
+        )
+    return sig.hexdigest()
 
 
 def scan_sources(
@@ -97,8 +142,9 @@ def scan_sources(
     exclude_patterns: Sequence[str] = (),
     *,
     retry_delay: float = 2.0,
+    compute_hash: bool = True,
 ) -> SourceSnapshot:
-    """Walk all source paths, apply exclusions, and compute a deterministic SHA-256 digest."""
+    """Walk all source paths, apply exclusions, build stat signature, and optionally compute SHA-256."""
     existing_sources: list[Path] = []
     missing_sources: list[str] = []
     files: list[SnapshotFile] = []
@@ -116,9 +162,9 @@ def scan_sources(
         if expanded.is_file():
             rel = Path(expanded.name)
             if not should_exclude(rel, exclude_patterns):
-                size = os.stat(win_long_path(expanded)).st_size
-                files.append(SnapshotFile(src_idx, expanded, rel, size))
-                total_bytes += size
+                st = os.stat(win_long_path(expanded))
+                files.append(SnapshotFile(src_idx, expanded, rel, st.st_size, st.st_mtime_ns))
+                total_bytes += st.st_size
         elif expanded.is_dir():
             for root, dirnames, filenames in os.walk(expanded):
                 root_path = Path(root)
@@ -140,22 +186,20 @@ def scan_sources(
                         st = os.stat(win_long_path(abs_file))
                     except OSError:
                         continue
-                    files.append(SnapshotFile(src_idx, abs_file, rel_file, st.st_size))
+                    files.append(SnapshotFile(src_idx, abs_file, rel_file, st.st_size, st.st_mtime_ns))
                     total_bytes += st.st_size
 
     files.sort(key=lambda f: (f.source_index, f.rel_path.as_posix().lower()))
+    stat_sig = _compute_stat_signature(missing_sources, files)
 
-    hasher = hashlib.sha256()
-    for sf in files:
-        header = f"{sf.source_index}|{sf.rel_path.as_posix().lower()}|{sf.size}\n".encode("utf-8")
-        hasher.update(header)
-        _hash_file_with_retry(sf.abs_path, hasher, retry_delay=retry_delay)
-        hasher.update(b"\n")
-
-    return SourceSnapshot(
+    snapshot = SourceSnapshot(
         existing_sources=existing_sources,
         missing_sources=missing_sources,
         files=files,
-        digest=hasher.hexdigest(),
+        digest="",
         total_bytes=total_bytes,
+        stat_signature=stat_sig,
     )
+    if compute_hash:
+        compute_snapshot_digest(snapshot, retry_delay=retry_delay)
+    return snapshot

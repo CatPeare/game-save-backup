@@ -20,15 +20,16 @@ game-save-backup/
 
 ## Features
 
-- **Dual-Drive Copy-Only Backups (`C:` & `D:`):** Copies saves to `C:\GameSaveBackups` and `D:\GameSaveBackups` by default (fully configurable, supports extra drives). Source save files are **never moved or modified**.
-- **Atomic Staging & 5-Version Retention:** Copies into a temporary `.staging_*` folder, commits atomically once complete, and keeps **5 versions** (1 latest + 4 older backups, configurable). Older versions are pruned only after the new copy succeeds.
-- **Smart SHA-256 Change Detection:** Skips unchanged saves so older backups are never overwritten by identical duplicates. Tracks hashes per target drive — if a drive was disconnected earlier, it catches up automatically when reconnected.
+- **Parallel Dual-Drive Copy-Only Backups (`C:` & `D:`):** Copies saves to `C:\GameSaveBackups` and `D:\GameSaveBackups` concurrently (fully configurable, supports extra drives). Source save files are **never moved or modified**.
+- **NTFS Hardlink Deduplication (70–85% Disk Space Savings Without ZIP):** Links verified byte-identical files across backup versions on the same drive using NTFS hardlinks (`os.link`) while copying only modified files — every backup remains a normal browsable folder, and deleting an older version never affects newer ones.
+- **Atomic Staging, 5-Version Retention & Milestone Pinning (📌):** Copies into a temporary `.staging_*` folder, commits atomically once complete, and keeps **5 rolling versions** (1 latest + 4 older backups, configurable). Pin any important backup version (*"Before final boss"*, *"Clean unmodded save"*) with a custom note so auto-pruning never deletes it.
+- **Two-Stage Fast Pre-Check (`size + mtime_ns` → `SHA-256`):** Checks file metadata signatures in milliseconds with ~0 MB disk reads when saves haven't changed, falling back to full deterministic SHA-256 verification whenever metadata differs or a target drive needs recovery.
 - **Hybrid Game Save Scanner:**
-  - Built-in catalog of popular PC games, `Documents\My Games`, `Saved Games`, and publisher folders
-  - Unreal Engine codename resolver (`SB` → *Stellar Blade*, `b1` → *Black Myth: Wukong*, `Pal` → *Palworld*, etc.) and Unity (`AppData\LocalLow`) heuristics
-  - Steam `userdata` scanner resolving real titles from local `appmanifest_*.acf` files
-  - Online/server-side game hints (*Apex Legends, Fortnite, CS2*, etc.), quick-select controls (*Select All / Select Offline Only / Select Online Only*), and a permanent **Ignore** list
-  - Manual folder or single-file addition for any game
+  - Built-in catalog of popular PC games, `Documents\My Games`, `Saved Games`, and publisher folders (filtering non-save subfolders like `Social Club` and `Launcher`, and suppressing nested duplicate paths)
+  - Unreal Engine & folder codename resolver (`SB` → *Stellar Blade*, `b1` → *Black Myth: Wukong*, `Hk_project` → *Stray*, `Pal` → *Palworld*, etc.) and Unity (`AppData\LocalLow`) heuristics
+  - 4-tier Steam `userdata` title resolver: installed `appmanifest_*.acf` manifests, offline decoding of Steam's local sharded `appcache/appinfo/appinfo_*.vdf` binary cache (resolves uninstalled Steam games!), built-in popular AppID dictionary, and cached Steam Store lookup
+  - Online/server-side game hints (*Apex Legends, Fortnite, CS2*, etc.), quick-select controls, bulk actions + **"Remove & Ignore"** in *My Games*, and a permanent **Ignore** list
+- **Portable Profile Export / Import:** Export and import your game list, ignore list, and preferences across PCs or fresh Windows installs using `%USERPROFILE%`, `%DOCUMENTS%`, `%APPDATA%`, `%LOCALLOW%`, `%SAVEDGAMES%`, and `%STEAM%` path templates.
 - **Silent Startup & Periodic Auto-Backup (0 MB idle RAM):** Uses Windows Task Scheduler (`LeastPrivilege`, `Priority=7`, no console window) to run 5 minutes after logon and optionally repeat every 2–3 hours while your PC stays on + native Windows Toast notifications. Zero background RAM usage when idle.
 - **One-Click Safe Restore:** Choose between **Overwrite** or **Clean Restore (Exact)** — automatically saves a `_pre_restore_*` safety snapshot of your current save files first.
 - **Safety Guards:** Cross-process file lock (`backup.lock`), nested source/target prevention, low disk space protection (`500 MB` default margin), locked-file retry, and Windows `>260 char` long-path support.

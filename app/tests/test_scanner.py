@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import struct
 
 from src.models import GameEntry
 from src.scanner import scan_for_game_saves
@@ -150,3 +151,96 @@ def test_scanner_resolves_unreal_codenames(tmp_path: Path):
     by_name = {c.name: c for c in candidates}
     assert "Stellar Blade" in by_name
     assert "Palworld" in by_name
+
+
+def test_scanner_resolves_uninstalled_steam_appids_via_sharded_appinfo_and_catalog(tmp_path: Path):
+    steam = tmp_path / "Steam"
+
+    # 1. Uninstalled popular game (105600 = Terraria) -> no appmanifest, resolved from built-in table
+    terraria_remote = steam / "userdata" / "99999" / "105600" / "remote"
+    terraria_remote.mkdir(parents=True)
+    (terraria_remote / "world1.wld").write_bytes(b"terraria_world")
+
+    # 2. Uninstalled custom AppID (999888) -> resolved from synthetic sharded appcache/appinfo/appinfo_00.vdf
+    custom_remote = steam / "userdata" / "99999" / "999888" / "remote"
+    custom_remote.mkdir(parents=True)
+    (custom_remote / "slot.sav").write_bytes(b"custom_save")
+
+    # Build a minimal valid 0x0756442A sharded appinfo_00.vdf containing AppID 999888 -> "Secret Indie RPG™"
+    strs = [b"appinfo", b"common", b"name"]
+    str_blob = b"\x00".join(strs) + b"\x00"
+    vdf_chunk = (
+        b"\x00" * 20  # 20-byte SHA-1 prefix
+        + b"\x00" + struct.pack("<I", 0)  # dict "appinfo"
+        + b"\x00" + struct.pack("<I", 1)  # dict "common"
+        + b"\x01" + struct.pack("<I", 2) + "Secret Indie RPG™".encode("utf-8") + b"\x00"
+        + b"\x08\x08\x08"
+    )
+    rec_80 = struct.pack("<3I", 999888, 0, len(vdf_chunk)) + b"\x00" * (80 - 12)
+    header_44 = struct.pack(
+        "<9I",
+        0x0756442A,
+        1,
+        0,
+        256,
+        1,
+        80,
+        len(strs),
+        len(str_blob),
+        len(vdf_chunk),
+    ) + b"\x00" * 8
+    appinfo_dir = steam / "appcache" / "appinfo"
+    appinfo_dir.mkdir(parents=True)
+    (appinfo_dir / "appinfo_00.vdf").write_bytes(header_44 + rec_80 + str_blob + vdf_chunk)
+
+    empty_roots = {k: [] for k in ("home", "documents", "saved_games", "local", "locallow", "roaming")}
+    candidates = scan_for_game_saves(
+        roots_override=empty_roots,
+        steam_root_override=steam,
+        include_steam=True,
+        cache_dir=tmp_path / "cache",
+    )
+    by_name = {c.name: c for c in candidates}
+    assert "Terraria" in by_name
+    assert "Secret Indie RPG" in by_name
+    assert "Steam App 999888" not in by_name
+
+
+def test_scanner_filters_publisher_noise_and_suppresses_nested_duplicates(tmp_path: Path):
+    docs = tmp_path / "Documents"
+    local = tmp_path / "Local"
+
+    # Known catalog matches Rockstar Games\Red Dead Redemption 2\Profiles;
+    # parent Rockstar Games\Red Dead Redemption 2 must NOT appear as a duplicate,
+    # and Rockstar Games\Social Club + Launcher must be filtered out!
+    rdr_profiles = docs / "Rockstar Games" / "Red Dead Redemption 2" / "Profiles"
+    rdr_profiles.mkdir(parents=True)
+    (rdr_profiles / "SRDR30000").write_bytes(b"arthur")
+
+    social_club = docs / "Rockstar Games" / "Social Club"
+    social_club.mkdir(parents=True)
+    (social_club / "profile.dat").write_bytes(b"noise")
+
+    launcher = docs / "Rockstar Games" / "Launcher"
+    launcher.mkdir(parents=True)
+    (launcher / "settings.json").write_text("{}", encoding="utf-8")
+
+    # Hk_project -> Stray
+    stray = local / "Hk_project" / "Saved" / "SaveGames"
+    stray.mkdir(parents=True)
+    (stray / "Slot_1.sav").write_bytes(b"meow")
+
+    roots = {
+        "home": [tmp_path],
+        "documents": [docs],
+        "saved_games": [],
+        "local": [local],
+        "locallow": [],
+        "roaming": [],
+    }
+    candidates = scan_for_game_saves(roots_override=roots, include_steam=False)
+    names = [c.name for c in candidates]
+    assert names.count("Red Dead Redemption 2") == 1
+    assert "Social Club" not in names
+    assert "Launcher" not in names
+    assert "Stray" in names
