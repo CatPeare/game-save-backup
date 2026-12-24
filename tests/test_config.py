@@ -1,0 +1,137 @@
+"""Tests for configuration persistence, state tracking, and Windows folder sanitization."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from src.config import (
+    BackupLock,
+    BackupLockError,
+    ConfigManager,
+    StateStore,
+    clear_log_file,
+    format_bytes,
+    sanitize_folder_name,
+    setup_logger,
+    win_long_path,
+)
+from src.models import AppConfig, GameEntry
+from src.notifier import build_toast_ps_script
+
+
+def test_default_config_values():
+    cfg = AppConfig()
+    assert cfg.backup_targets == [r"C:\OyunSaveYedekleri", r"D:\OyunSaveYedekleri"]
+    assert cfg.keep_old_versions == 4
+    assert cfg.max_versions == 5
+    assert cfg.startup_delay_minutes == 5
+    assert cfg.ignored_scan_paths == []
+
+
+def test_sanitize_folder_name():
+    assert sanitize_folder_name("Baldur's Gate 3: Deluxe?") == "Baldur's Gate 3_ Deluxe_"
+    assert sanitize_folder_name("  CON  ") == "CON_Game"
+    assert sanitize_folder_name("NUL") == "NUL_Game"
+    assert sanitize_folder_name("...") == "Oyun"
+    assert sanitize_folder_name("Elden   Ring...") == "Elden Ring"
+
+
+def test_format_bytes():
+    assert format_bytes(512) == "512 B"
+    assert format_bytes(2048) == "2.0 KB"
+    assert format_bytes(5 * 1024 * 1024) == "5.0 MB"
+
+
+def test_config_roundtrip(tmp_path: Path):
+    mgr = ConfigManager(tmp_path)
+    cfg = AppConfig(
+        backup_targets=[str(tmp_path / "C_bak"), str(tmp_path / "D_bak")],
+        keep_old_versions=4,
+        startup_delay_minutes=7,
+        ignored_scan_paths=[r"C:\Users\Test\Saved Games\Respawn\Apex"],
+        games=[
+            GameEntry(
+                name="Elden Ring",
+                source_paths=[r"C:\Fake\EldenRing"],
+                exclude_patterns=["*.bak"],
+                notes="Main char",
+            )
+        ],
+    )
+    mgr.save(cfg)
+
+    loaded = mgr.load()
+    assert loaded.backup_targets == cfg.backup_targets
+    assert loaded.keep_old_versions == 4
+    assert loaded.max_versions == 5
+    assert loaded.startup_delay_minutes == 7
+    assert loaded.ignored_scan_paths == [r"C:\Users\Test\Saved Games\Respawn\Apex"]
+    assert len(loaded.games) == 1
+    assert loaded.games[0].name == "Elden Ring"
+    assert loaded.games[0].exclude_patterns == ["*.bak"]
+
+
+def test_state_store_per_target(tmp_path: Path):
+    store = StateStore(tmp_path)
+    store.set_target_state(
+        "g1",
+        "Witcher 3",
+        r"C:\Backups",
+        content_hash="abc123",
+        version_name="2026-12-24_10-00-00",
+        version_path=r"C:\Backups\Witcher 3\2026-12-24_10-00-00",
+        backed_up_at="2026-12-24T10:00:00",
+        file_count=3,
+        total_bytes=1024,
+    )
+    store.save()
+
+    reloaded = StateStore(tmp_path)
+    rec = reloaded.get_target_state("g1", r"c:\backups")
+    assert rec is not None
+    assert rec["last_hash"] == "abc123"
+    assert reloaded.get_target_state("g1", r"D:\Backups") is None
+
+
+def test_backup_lock_prevents_concurrent_acquisition(tmp_path: Path):
+    lock1 = BackupLock(tmp_path)
+    lock2 = BackupLock(tmp_path)
+    with lock1:
+        assert lock2.acquire() is False
+        try:
+            with lock2:
+                raise AssertionError("Expected BackupLockError")
+        except BackupLockError:
+            pass
+    # Once released, lock2 can acquire cleanly
+    assert lock2.acquire() is True
+    lock2.release()
+
+
+def test_clear_log_file_leaves_no_null_bytes(tmp_path: Path):
+    logger = setup_logger(tmp_path, name=f"test_logger_{tmp_path.name}")
+    log_path = tmp_path / "saveguard.log"
+    logger.info("ilk satir")
+    clear_log_file(logger, log_path)
+    assert log_path.read_bytes() == b""
+    logger.info("ikinci satir")
+    raw = log_path.read_bytes()
+    assert b"\x00" not in raw
+    assert b"ikinci satir" in raw
+    for h in list(logger.handlers):
+        h.close()
+        logger.removeHandler(h)
+
+
+def test_win_long_path_prefix():
+    short = r"C:\Games\Save\file.sav"
+    assert not win_long_path(short).startswith("\\\\?\\")
+    deep = "C:\\" + ("a" * 60 + "\\") * 5 + "save.sav"
+    assert win_long_path(deep).startswith("\\\\?\\")
+
+
+def test_toast_script_escapes_dollar_backtick_and_herestring():
+    script = build_toast_ps_script("SaveGuard $100 `test` & <ok>", "Line1\n'@\nLine2")
+    assert "$xml = @'" in script
+    assert "SaveGuard $100 `test` &amp; &lt;ok&gt;" in script
+    assert "\n'@\nLine2" not in script

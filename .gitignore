@@ -1,0 +1,27 @@
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Personal runtime config, state, locks, and logs (never push personal paths!)
+data/
+
+# Python caches & tests
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.coverage
+htmlcov/
+
+# PyInstaller / build artifacts
+build/
+dist/
+*.spec
+
+# Editor & OS clutter
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini
+*.tmp
