@@ -6,6 +6,18 @@ SaveGuard is a lightweight Windows desktop app that automatically backs up your 
 
 ---
 
+## Project Layout
+
+```text
+game-save-backup/
+├── SaveGuard.bat        ← Double-click to launch (auto-installs on first run!)
+├── README.md
+├── app/                 ← Application source, entry points, requirements & tests
+└── scripts/             ← Setup.bat, Kurulum.bat & BuildExe.bat
+```
+
+---
+
 ## Features
 
 - **Dual-Drive Copy-Only Backups (`C:` & `D:`):** Copies saves to `C:\GameSaveBackups` and `D:\GameSaveBackups` by default (fully configurable, supports extra drives). Source save files are **never moved or modified**.
@@ -42,13 +54,13 @@ D:\GameSaveBackups\
 ## Quick Setup on Any Windows PC
 
 ### Option 1: One-Click Auto Setup (Recommended)
-Download this repository (`Code → Download ZIP` or `git clone`) and double-click **`Setup.bat`** (or **`SaveGuard.bat`** / **`Kurulum.bat`**):
-1. If Python 3.10+ is not installed, `Setup.bat` automatically installs **Python 3.12** via Windows `winget`.
-2. Creates a local `.venv` and installs `customtkinter` from `requirements.txt`.
-3. Optionally creates a Desktop shortcut and launches SaveGuard.
+Download this repository (`Code → Download ZIP` or `git clone`) and simply double-click **`SaveGuard.bat`** (or `scripts\Setup.bat` if you also want a Desktop shortcut):
+1. If Python 3.10+ is not installed, `scripts\Setup.bat` automatically installs **Python 3.12** via Windows `winget`.
+2. Creates a local `.venv` and installs `customtkinter` from `app\requirements.txt`.
+3. Launches SaveGuard right away.
 
 ### Option 2: Standalone `.EXE` (No Python Required)
-Double-click **`BuildExe.bat`** on your dev PC to generate a single portable `dist\SaveGuard.exe` (works with Task Scheduler without Python).
+Double-click **`scripts\BuildExe.bat`** on your dev PC to generate a single portable `dist\SaveGuard.exe` (works with Task Scheduler without Python).
 
 ---
 
@@ -60,13 +72,13 @@ Double-click **`BuildExe.bat`** on your dev PC to generate a single portable `di
 ---
 
 ## Türkçe Özet
-SaveGuard, oyun save dosyalarını **taşımadan yalnızca kopyalayarak** hem `C:` hem `D:` disklerine otomatik yedekler ve her oyun için son **5 sürümü** saklar. Uygulama varsayılan olarak **İngilizce** açılır; sol menüdeki veya **Settings** sekmesindeki dil menüsünden tek tıkla **Türkçe**'ye geçebilirsiniz. Yeni bir bilgisayarda **`Setup.bat`** veya **`Kurulum.bat`** dosyasına çift tıklamanız yeterlidir.
+SaveGuard, oyun save dosyalarını **taşımadan yalnızca kopyalayarak** hem `C:` hem `D:` disklerine otomatik yedekler ve her oyun için son **5 sürümü** saklar. Yeni bir bilgisayarda sadece ana klasördeki **`SaveGuard.bat`** dosyasına çift tıklamanız yeterlidir (Python ve kütüphaneleri otomatik kurar). Uygulama varsayılan olarak **İngilizce** açılır; sol menüden veya **Settings** sekmesinden tek tıkla **Türkçe**'ye geçebilirsiniz.
 
 ---
 
 ## Development & Tests
 
 ```powershell
-.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+.\.venv\Scripts\python.exe -m pip install -r app\requirements-dev.txt
 .\.venv\Scripts\pytest.exe -v
 ```

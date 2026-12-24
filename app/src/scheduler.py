@@ -97,7 +97,7 @@ def build_task_xml(
     else:
         root = Path(working_dir) if working_dir else PROJECT_ROOT
         py_exe = Path(python_exe) if python_exe else resolve_pythonw_executable(root)
-        runner = Path(script_path) if script_path else (root / "run_backup.py")
+        runner = Path(script_path) if script_path else (root / "app" / "run_backup.py")
         exec_cmd = str(py_exe)
         args = f'"{runner}" --silent --notify'
 

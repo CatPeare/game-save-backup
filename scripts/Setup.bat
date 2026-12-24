@@ -1,7 +1,9 @@
 @echo off
 setlocal EnableExtensions EnableDelayedExpansion
 chcp 65001 >nul
-cd /d "%~dp0"
+
+for %%I in ("%~dp0..") do set "ROOT_DIR=%%~fI"
+cd /d "%ROOT_DIR%"
 
 set "AUTO_MODE=0"
 if /I "%~1"=="--auto" set "AUTO_MODE=1"
@@ -44,7 +46,7 @@ call :FIND_PYTHON
 if not defined PY_EXE (
     echo.
     echo Python was installed, but PATH has not refreshed in this window yet.
-    echo Please close this window and double-click Setup.bat once more.
+    echo Please close this window and double-click SaveGuard.bat once more.
     if "%AUTO_MODE%"=="0" pause
     exit /b 1
 )
@@ -64,9 +66,9 @@ if not exist ".venv\Scripts\python.exe" (
     echo [2/3] Existing .venv found.
 )
 
-echo [3/3] Installing required packages ^(requirements.txt^)...
+echo [3/3] Installing required packages ^(app\requirements.txt^)...
 ".venv\Scripts\python.exe" -m pip install --upgrade pip --quiet
-".venv\Scripts\python.exe" -m pip install -r "requirements.txt" --quiet
+".venv\Scripts\python.exe" -m pip install -r "app\requirements.txt" --quiet
 if errorlevel 1 (
     echo ERROR: Failed to install packages. Check your internet connection.
     if "%AUTO_MODE%"=="0" pause
@@ -84,14 +86,14 @@ echo.
 set "MAKE_SHORTCUT=Y"
 set /p "MAKE_SHORTCUT=Create a SaveGuard shortcut on Desktop? (Y/N) [Y]: "
 if /I "!MAKE_SHORTCUT!"=="Y" (
-    set "SG_DIR=%~dp0"
-    powershell -NoProfile -ExecutionPolicy Bypass -Command "$d = $env:SG_DIR; $ws = New-Object -ComObject WScript.Shell; $sc = $ws.CreateShortcut((Join-Path ([Environment]::GetFolderPath('Desktop')) 'SaveGuard.lnk')); $sc.TargetPath = (Join-Path $d 'SaveGuard.bat'); $sc.WorkingDirectory = $d.TrimEnd('\'); $sc.IconLocation = 'shell32.dll,46'; $sc.Description = 'SaveGuard - Game Save Backup Manager'; $sc.Save()"
+    set "SG_DIR=%ROOT_DIR%"
+    powershell -NoProfile -ExecutionPolicy Bypass -Command "$d = $env:SG_DIR; $ws = New-Object -ComObject WScript.Shell; $sc = $ws.CreateShortcut((Join-Path ([Environment]::GetFolderPath('Desktop')) 'SaveGuard.lnk')); $sc.TargetPath = (Join-Path $d 'SaveGuard.bat'); $sc.WorkingDirectory = $d; $sc.IconLocation = 'shell32.dll,46'; $sc.Description = 'SaveGuard - Game Save Backup Manager'; $sc.Save()"
     echo Desktop shortcut created.
 )
 
 echo.
 echo Launching SaveGuard...
-start "" ".venv\Scripts\pythonw.exe" "run_gui.py"
+start "" ".venv\Scripts\pythonw.exe" "app\run_gui.py"
 timeout /t 2 >nul
 exit /b 0
 
