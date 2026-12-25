@@ -61,6 +61,18 @@ def win_long_path(path: Path | str) -> str:
     return "\\\\?\\" + path_str
 
 
+def win_walk_root(path: Path | str) -> str:
+    """Unconditionally apply Windows `\\\\?\\` prefix so `os.walk` descends into >260-char subdirs."""
+    path_str = os.path.abspath(str(path))
+    if os.name != "nt":
+        return path_str
+    if path_str.startswith("\\\\?\\"):
+        return path_str
+    if path_str.startswith("\\\\"):
+        return "\\\\?\\UNC\\" + path_str.lstrip("\\")
+    return "\\\\?\\" + path_str
+
+
 def format_bytes(num_bytes: int) -> str:
     """Format byte count into a human-readable string."""
     size = float(max(0, num_bytes))
@@ -74,13 +86,24 @@ def format_bytes(num_bytes: int) -> str:
 
 
 def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
-    """Write JSON atomically using a unique per-process temp file so concurrent runs never collide."""
+    """Write JSON atomically using a unique per-process temp file with brief Windows Defender retry."""
+    import time
+
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = path.parent / f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp"
     text = json.dumps(payload, ensure_ascii=False, indent=2)
+    delays = (0.1, 0.3, 0.7)
     try:
         tmp_path.write_text(text, encoding="utf-8")
-        os.replace(tmp_path, path)
+        for attempt in range(len(delays) + 1):
+            try:
+                os.replace(tmp_path, path)
+                return
+            except PermissionError:
+                if attempt < len(delays):
+                    time.sleep(delays[attempt])
+                    continue
+                raise
     except Exception:
         if tmp_path.exists():
             try:
@@ -157,14 +180,31 @@ class BackupLock:
         self.release()
 
 
+def _preserve_corrupt_json(path: Path) -> Path | None:
+    """Copy/move a corrupt JSON file to `<name>.corrupt.<timestamp>` so data is never lost silently."""
+    try:
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        backup_path = path.with_name(f"{path.name}.corrupt.{stamp}")
+        idx = 1
+        while backup_path.exists():
+            backup_path = path.with_name(f"{path.name}.corrupt.{stamp}_{idx}")
+            idx += 1
+        os.replace(path, backup_path)
+        return backup_path
+    except OSError:
+        return None
+
+
 class ConfigManager:
     """Loads and saves AppConfig from data/config.json."""
 
     def __init__(self, data_dir: Path | None = None) -> None:
         self.data_dir = Path(data_dir) if data_dir else DEFAULT_DATA_DIR
         self.config_path = self.data_dir / "config.json"
+        self.last_corrupt_backup: Path | None = None
 
     def load(self) -> AppConfig:
+        self.last_corrupt_backup = None
         if not self.config_path.exists():
             cfg = AppConfig()
             self.save(cfg)
@@ -173,8 +213,16 @@ class ConfigManager:
             raw = json.loads(self.config_path.read_text(encoding="utf-8"))
             if isinstance(raw, dict):
                 return AppConfig.from_dict(raw)
-        except Exception:
-            pass
+        except Exception as exc:
+            logging.getLogger("saveguard").error(
+                "Corrupt config.json (%s); preserving backup before using defaults.",
+                exc,
+            )
+        else:
+            logging.getLogger("saveguard").error(
+                "config.json root is not a JSON object; preserving backup before using defaults."
+            )
+        self.last_corrupt_backup = _preserve_corrupt_json(self.config_path)
         return AppConfig()
 
     def save(self, config: AppConfig) -> None:
@@ -187,6 +235,7 @@ class StateStore:
     def __init__(self, data_dir: Path | None = None) -> None:
         self.data_dir = Path(data_dir) if data_dir else DEFAULT_DATA_DIR
         self.state_path = self.data_dir / "state.json"
+        self.last_corrupt_backup: Path | None = None
         self._data: dict[str, Any] = self._load_raw()
 
     def _load_raw(self) -> dict[str, Any]:
@@ -197,8 +246,16 @@ class StateStore:
             if isinstance(raw, dict):
                 raw.setdefault("games", {})
                 return raw
-        except Exception:
-            pass
+        except Exception as exc:
+            logging.getLogger("saveguard").error(
+                "Corrupt state.json (%s); preserving backup before rebuilding state.",
+                exc,
+            )
+        else:
+            logging.getLogger("saveguard").error(
+                "state.json root is not a JSON object; preserving backup before rebuilding state."
+            )
+        self.last_corrupt_backup = _preserve_corrupt_json(self.state_path)
         return {"games": {}, "last_run_at": None, "last_summary": ""}
 
     def reload(self) -> None:
@@ -354,8 +411,9 @@ class StateStore:
             targets[key] = replacement
         else:
             del targets[key]
-            game_rec.pop("last_stat_sig", None)
-            game_rec.pop("last_content_hash", None)
+        # Clear cached live-file stat signature so next backup verifies against updated target state
+        game_rec.pop("last_stat_sig", None)
+        game_rec.pop("last_content_hash", None)
 
     def remove_game(self, game_id: str) -> None:
         games = self._data.get("games", {})

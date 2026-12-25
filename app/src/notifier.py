@@ -5,22 +5,25 @@ from __future__ import annotations
 import base64
 import logging
 import os
+import re
 import subprocess
 from xml.sax.saxutils import escape as xml_escape
 
 
 _PS_APP_ID = r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe"
+_ILLEGAL_XML_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 
 
 def _sanitize_ps_here_string(text: str) -> str:
-    """Prevent premature termination of a single-quoted PowerShell here-string (`'@`)."""
-    return text.replace("\r\n", "\n").replace("\r", "\n").replace("\n'@", "\n' @")
+    """Strip illegal XML 1.0 control chars and prevent premature here-string termination (`'@`)."""
+    cleaned = _ILLEGAL_XML_CTRL_RE.sub("", text)
+    return cleaned.replace("\r\n", "\n").replace("\r", "\n").replace("\n'@", "\n' @")
 
 
 def build_toast_ps_script(title: str, message: str) -> str:
     """Build a safe PowerShell script using a literal single-quoted here-string."""
-    safe_title = _sanitize_ps_here_string(xml_escape(title.strip()[:120]))
-    safe_message = _sanitize_ps_here_string(xml_escape(message.strip()[:400]))
+    safe_title = _sanitize_ps_here_string(xml_escape(_ILLEGAL_XML_CTRL_RE.sub("", title.strip()[:120])))
+    safe_message = _sanitize_ps_here_string(xml_escape(_ILLEGAL_XML_CTRL_RE.sub("", message.strip()[:400])))
 
     return f"""
 [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null

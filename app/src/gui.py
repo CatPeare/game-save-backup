@@ -6,8 +6,10 @@ from dataclasses import dataclass
 from datetime import datetime
 import os
 from pathlib import Path
+import queue
 import shutil
 import threading
+import time
 import tkinter as tk
 from tkinter import filedialog, messagebox
 from typing import Callable
@@ -39,7 +41,17 @@ from .i18n import (
 from .models import AppConfig, GameEntry, RestoreResult, ScanCandidate, VersionInfo
 from .notifier import show_windows_toast
 from .scanner import scan_for_game_saves
-from .scheduler import TaskStatus, get_task_status, install_task, run_task_now, uninstall_task
+from .scheduler import (
+    TaskHealth,
+    TaskStatus,
+    compute_stale_backup_hours,
+    evaluate_task_health,
+    get_task_status,
+    install_task,
+    run_task_now,
+    uninstall_task,
+    update_launcher_language,
+)
 
 
 # Palette (light_mode_color, dark_mode_color)
@@ -93,16 +105,16 @@ def _open_in_explorer(path_str: str) -> None:
         messagebox.showerror(t("msg_error"), t("folder_open_error", err=exc))
 
 
-def _drive_free_text(target_root: str) -> tuple[bool, str]:
+def _drive_free_bytes(target_root: str) -> tuple[bool, int | None]:
     p = Path(target_root)
     anchor = Path(p.anchor) if p.anchor else p
     if not anchor.exists():
-        return False, t("drive_unavailable")
+        return False, None
     try:
         usage = shutil.disk_usage(str(anchor))
-        return True, t("drive_free", size=format_bytes(usage.free))
+        return True, int(usage.free)
     except OSError:
-        return True, t("drive_ready")
+        return True, None
 
 
 def _short_iso(iso_str: str | None) -> str:
@@ -213,6 +225,7 @@ class GameEditorDialog(ctk.CTkToplevel):
         self.size_warning_mb = size_warning_mb
         self.on_save = on_save
         self.source_paths: list[str] = list(game.source_paths) if game else []
+        self._size_calc_gen: int = 0
 
         self.title(t("dialog_edit_game") if game else t("dialog_add_game"))
         self.geometry("660x560")
@@ -430,13 +443,16 @@ class GameEditorDialog(ctk.CTkToplevel):
             ).pack(side="right", padx=6, pady=4)
 
         paths_copy = list(self.source_paths)
+        excludes_copy = list(self.parent_app.config.global_exclude_patterns)
+        self._size_calc_gen += 1
+        req_gen = self._size_calc_gen
         self.size_info_label.configure(text=t("lbl_calculating_size"), text_color=COLOR_MUTED)
 
         def _calc():
             try:
                 snap = scan_sources(
                     paths_copy,
-                    self.parent_app.config.global_exclude_patterns,
+                    excludes_copy,
                     retry_delay=0.0,
                     compute_hash=False,
                 )
@@ -446,16 +462,17 @@ class GameEditorDialog(ctk.CTkToplevel):
                 if total_mb >= self.size_warning_mb:
                     txt += t("lbl_size_warning", limit=self.size_warning_mb)
                     color = COLOR_AMBER
-                self.after(0, lambda: self._safe_set_size_label(txt, color))
+                self.parent_app._safe_ui(
+                    lambda g=req_gen, t_txt=txt, c=color: self._safe_set_size_label(g, t_txt, c)
+                )
             except Exception:
-                try:
-                    self.after(0, lambda: self._safe_set_size_label("", COLOR_MUTED))
-                except (tk.TclError, RuntimeError):
-                    pass
+                self.parent_app._safe_ui(lambda g=req_gen: self._safe_set_size_label(g, "", COLOR_MUTED))
 
         threading.Thread(target=_calc, daemon=True).start()
 
-    def _safe_set_size_label(self, text: str, color) -> None:
+    def _safe_set_size_label(self, req_gen: int, text: str, color) -> None:
+        if req_gen != self._size_calc_gen:
+            return
         try:
             if self.winfo_exists():
                 self.size_info_label.configure(text=text, text_color=color)
@@ -954,6 +971,8 @@ class SaveGuardApp(ctk.CTk):
         self._games_page: int = 0
         self._scan_search_after_id: str | None = None
         self._games_search_after_id: str | None = None
+        self._ui_queue: queue.Queue[Callable[[], None]] = queue.Queue()
+        self._ui_pump_after_id: str | None = None
 
         # Reusable widget pools
         self._game_card_slots: list[_GameCardSlot] = []
@@ -962,14 +981,33 @@ class SaveGuardApp(ctk.CTk):
         self._scan_packed_count: int = 0
 
         self._task_status: TaskStatus = TaskStatus(installed=False)
+        self._task_health: TaskHealth = evaluate_task_health(self._task_status)
+        self._task_status_loaded: bool = False
         self._target_entries: list[ctk.CTkEntry] = []
         self._target_usage_bytes: dict[str, int] = {}
+        self._target_free_info: dict[str, tuple[bool, int | None]] = {}
         self._game_version_counts: dict[str, dict[str, tuple[int, int]]] = {}
+        self._usage_refresh_running: bool = False
+        self._usage_refresh_pending: bool = False
+        self._usage_last_refresh_ts: float = 0.0
+        self._history_render_gen: int = 0
+        self._config_corrupt_backup: Path | None = self.config_manager.last_corrupt_backup
 
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self._build_layout()
+        self._drain_ui_queue()
         self._refresh_task_status_async()
         self._show_tab("games")
+        if self._config_corrupt_backup is not None:
+            backup_path = self._config_corrupt_backup
+            self.after(
+                200,
+                lambda p=backup_path: messagebox.showwarning(
+                    t("cfg_corrupt_title"),
+                    t("cfg_corrupt_body", backup=str(p)),
+                    parent=self,
+                ),
+            )
 
     @staticmethod
     def _scroll_to_top(scroll_frame: ctk.CTkScrollableFrame) -> None:
@@ -980,26 +1018,43 @@ class SaveGuardApp(ctk.CTk):
 
     def _on_close(self) -> None:
         self._closing = True
+        if self._ui_pump_after_id is not None:
+            try:
+                self.after_cancel(self._ui_pump_after_id)
+            except (tk.TclError, RuntimeError):
+                pass
+            self._ui_pump_after_id = None
         self.destroy()
 
     def _safe_ui(self, fn: Callable[[], None]) -> None:
-        """Schedule a UI callback safely from any worker thread without crashing on window close."""
+        """Queue a UI callback thread-safely for execution on the Tk main thread."""
         if self._closing:
             return
+        try:
+            self._ui_queue.put_nowait(fn)
+        except Exception:
+            pass
 
-        def _wrapped() -> None:
-            if self._closing:
-                return
+    def _drain_ui_queue(self) -> None:
+        """Drain callbacks posted by worker threads on the Tk main thread."""
+        if self._closing:
+            return
+        while True:
             try:
-                if self.winfo_exists():
+                fn = self._ui_queue.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                if not self._closing and self.winfo_exists():
                     fn()
             except (tk.TclError, RuntimeError):
                 pass
-
-        try:
-            self.after(0, _wrapped)
-        except (tk.TclError, RuntimeError):
-            pass
+        if not self._closing:
+            try:
+                if self.winfo_exists():
+                    self._ui_pump_after_id = self.after(100, self._drain_ui_queue)
+            except (tk.TclError, RuntimeError):
+                pass
 
     def _change_language(self, lang_code_or_label: str) -> None:
         """Switch UI language live without requiring an application restart."""
@@ -1027,6 +1082,8 @@ class SaveGuardApp(ctk.CTk):
         self.config.language = new_code
         set_language(new_code)
         self.config_manager.save(self.config)
+        if self.data_dir is None:
+            update_launcher_language(new_code)
         self.title(t("app_window_title", app=__app_name__))
 
         current_tab = self._active_tab
@@ -1043,7 +1100,16 @@ class SaveGuardApp(ctk.CTk):
         self._scan_packed_count = 0
 
         self._build_layout()
-        self._update_scheduler_badges()
+        if self._task_status_loaded:
+            self._task_health = evaluate_task_health(
+                self._task_status,
+                last_run_at=self.state_store.last_run_at,
+                repeat_interval_hours=self.config.repeat_interval_hours,
+            )
+            self._update_scheduler_badges()
+        else:
+            self._update_scheduler_badges()
+            self._refresh_task_status_async()
         if self._scan_candidates:
             self._update_scan_counters_only()
             self._render_scan_results()
@@ -1195,7 +1261,7 @@ class SaveGuardApp(ctk.CTk):
     def _build_games_view(self) -> ctk.CTkFrame:
         view = ctk.CTkFrame(self.content_host, fg_color=COLOR_BG)
         view.grid_columnconfigure(0, weight=1)
-        view.grid_rowconfigure(5, weight=1)
+        view.grid_rowconfigure(6, weight=1)
 
         header = ctk.CTkFrame(view, fg_color="transparent")
         header.grid(row=0, column=0, sticky="ew", padx=24, pady=(20, 12))
@@ -1248,6 +1314,63 @@ class SaveGuardApp(ctk.CTk):
         self.kpi_t2_val, self.kpi_t2_sub = self._make_kpi_card(self.kpi_frame, 2, t("kpi_target_2"))
         self.kpi_sched_val, self.kpi_sched_sub = self._make_kpi_card(self.kpi_frame, 3, t("kpi_schedule"))
 
+        # Row 2: Task Health Alert Banner (hidden when healthy or not installed)
+        self.task_health_banner = ctk.CTkFrame(
+            view,
+            fg_color=COLOR_CARD,
+            border_width=2,
+            border_color=COLOR_DANGER,
+            corner_radius=10,
+        )
+        self.task_health_banner.grid(row=2, column=0, sticky="ew", padx=24, pady=(0, 10))
+        self.task_health_banner.grid_columnconfigure(0, weight=1)
+        banner_txt = ctk.CTkFrame(self.task_health_banner, fg_color="transparent")
+        banner_txt.grid(row=0, column=0, sticky="ew", padx=(14, 8), pady=10)
+        self.task_banner_title = ctk.CTkLabel(
+            banner_txt,
+            text="",
+            anchor="w",
+            font=self._f14b,
+            text_color=COLOR_DANGER,
+        )
+        self.task_banner_title.pack(anchor="w")
+        self.task_banner_detail = ctk.CTkLabel(
+            banner_txt,
+            text="",
+            anchor="w",
+            justify="left",
+            wraplength=680,
+            font=self._f12,
+            text_color=COLOR_TEXT,
+        )
+        self.task_banner_detail.pack(anchor="w", pady=(2, 0))
+        banner_btns = ctk.CTkFrame(self.task_health_banner, fg_color="transparent")
+        banner_btns.grid(row=0, column=1, sticky="e", padx=(0, 12), pady=10)
+        self.task_banner_repair_btn = ctk.CTkButton(
+            banner_btns,
+            text=t("btn_repair_task"),
+            height=30,
+            width=116,
+            fg_color=COLOR_DANGER,
+            hover_color=COLOR_DANGER_HOVER,
+            font=self._f12b,
+            command=self._repair_scheduler_task,
+        )
+        self.task_banner_repair_btn.pack(side="left", padx=(0, 6))
+        self.task_banner_secondary_btn = ctk.CTkButton(
+            banner_btns,
+            text=t("btn_open_schedule"),
+            height=30,
+            width=96,
+            fg_color=COLOR_NEUTRAL_BTN,
+            hover_color=COLOR_NEUTRAL_HOVER,
+            text_color=COLOR_TEXT,
+            font=self._f12,
+            command=lambda: self._show_tab("settings"),
+        )
+        self.task_banner_secondary_btn.pack(side="left")
+        self.task_health_banner.grid_remove()
+
         status_bar = ctk.CTkFrame(
             view,
             fg_color=COLOR_CARD,
@@ -1255,7 +1378,7 @@ class SaveGuardApp(ctk.CTk):
             border_color=COLOR_BORDER,
             corner_radius=10,
         )
-        status_bar.grid(row=2, column=0, sticky="ew", padx=24, pady=(0, 10))
+        status_bar.grid(row=3, column=0, sticky="ew", padx=24, pady=(0, 10))
         status_bar.grid_columnconfigure(0, weight=1)
 
         self.status_label = ctk.CTkLabel(
@@ -1271,9 +1394,9 @@ class SaveGuardApp(ctk.CTk):
         self.progress_bar.grid(row=1, column=0, sticky="ew", padx=14, pady=(0, 10))
         self.progress_bar.set(0)
 
-        # Row 3: Search + Filter + Pagination
+        # Row 4: Search + Filter + Pagination
         games_filter = ctk.CTkFrame(view, fg_color="transparent")
-        games_filter.grid(row=3, column=0, sticky="ew", padx=24, pady=(0, 4))
+        games_filter.grid(row=4, column=0, sticky="ew", padx=24, pady=(0, 4))
 
         self.games_search_entry = ctk.CTkEntry(
             games_filter,
@@ -1357,9 +1480,9 @@ class SaveGuardApp(ctk.CTk):
         )
         self.games_count_hint.pack(side="right", padx=(0, 12))
 
-        # Row 4: Bulk Selection & Bulk Actions Toolbar
+        # Row 5: Bulk Selection & Bulk Actions Toolbar
         bulk_bar = ctk.CTkFrame(view, fg_color="transparent")
-        bulk_bar.grid(row=4, column=0, sticky="ew", padx=24, pady=(0, 6))
+        bulk_bar.grid(row=5, column=0, sticky="ew", padx=24, pady=(0, 6))
 
         ctk.CTkButton(
             bulk_bar,
@@ -1444,7 +1567,7 @@ class SaveGuardApp(ctk.CTk):
         ).pack(side="right", padx=3)
 
         self.games_list_frame = FastScrollableFrame(view, fg_color="transparent")
-        self.games_list_frame.grid(row=5, column=0, sticky="nsew", padx=20, pady=(0, 18))
+        self.games_list_frame.grid(row=6, column=0, sticky="nsew", padx=20, pady=(0, 18))
         self.games_list_frame.grid_columnconfigure(0, weight=1)
 
         # Reusable empty-state widgets inside `games_list_frame`
@@ -1706,13 +1829,13 @@ class SaveGuardApp(ctk.CTk):
         text = f"  [{' | '.join(ver_parts)}]"
         return text, (COLOR_PRIMARY if any_present else COLOR_MUTED)
 
-    def _refresh_games_view(self, *, keep_scroll: bool = False) -> None:
+    def _refresh_games_view(self, *, keep_scroll: bool = False, force_usage: bool = False) -> None:
         valid_ids = {g.id for g in self.config.games}
         self._selected_game_ids.intersection_update(valid_ids)
         self.state_store.reload()
         self._update_games_kpi_header()
         self._update_target_kpis()
-        self._refresh_target_usage_async()
+        self._refresh_target_usage_async(force=force_usage)
         self._update_scheduler_badges()
         self._update_games_bulk_buttons()
 
@@ -1746,37 +1869,77 @@ class SaveGuardApp(ctk.CTk):
         ):
             if idx < len(targets):
                 target_path = targets[idx]
-                ok, free_txt = _drive_free_text(target_path)
                 drive_label = Path(target_path).anchor.rstrip("\\") or target_path
-                val_lbl.configure(
-                    text=f"{drive_label} ({t('drive_ready') if ok else t('drive_missing')})",
-                    text_color=COLOR_PRIMARY if ok else COLOR_DANGER,
-                )
-                used = self._target_usage_bytes.get(target_path)
-                used_part = t("kpi_backup_used", size=format_bytes(used)) if used is not None else ""
-                extra_part = t("kpi_extra_targets", count=extra_cnt) if (idx == 1 and extra_cnt > 0) else ""
-                sub_lbl.configure(text=f"{used_part}{free_txt}{extra_part}\n{target_path}")
+                free_info = self._target_free_info.get(target_path)
+                if free_info is None:
+                    val_lbl.configure(text=drive_label, text_color=COLOR_MUTED)
+                    sub_lbl.configure(text=f"{t('sidebar_checking')}\n{target_path}")
+                else:
+                    ok, free_bytes = free_info
+                    if not ok:
+                        free_txt = t("drive_unavailable")
+                    elif free_bytes is not None:
+                        free_txt = t("drive_free", size=format_bytes(free_bytes))
+                    else:
+                        free_txt = t("drive_ready")
+                    val_lbl.configure(
+                        text=f"{drive_label} ({t('drive_ready') if ok else t('drive_missing')})",
+                        text_color=COLOR_PRIMARY if ok else COLOR_DANGER,
+                    )
+                    used = self._target_usage_bytes.get(target_path)
+                    used_part = t("kpi_backup_used", size=format_bytes(used)) if used is not None else ""
+                    extra_part = t("kpi_extra_targets", count=extra_cnt) if (idx == 1 and extra_cnt > 0) else ""
+                    sub_lbl.configure(text=f"{used_part}{free_txt}{extra_part}\n{target_path}")
             else:
                 val_lbl.configure(text=t("kpi_target_undefined"), text_color=COLOR_MUTED)
                 sub_lbl.configure(text=t("kpi_target_undefined_sub"))
 
-    def _refresh_target_usage_async(self) -> None:
+    def _refresh_target_usage_async(self, *, force: bool = False) -> None:
+        if not force and self._usage_last_refresh_ts > 0 and (time.monotonic() - self._usage_last_refresh_ts) < 15.0:
+            return
+        if self._usage_refresh_running:
+            if force:
+                self._usage_refresh_pending = True
+            return
+
+        self._usage_refresh_running = True
+        self._usage_refresh_pending = False
         games_snapshot = list(self.config.games)
+        targets_snapshot = list(self.config.backup_targets)
+        data_dir = self.state_store.data_dir
 
         def _worker():
-            engine = BackupEngine(self.config, self.state_store, logger=self.logger)
-            usage = engine.get_total_backup_usage()
-            counts_map = {g.id: engine.count_versions_detail_per_target(g) for g in games_snapshot}
+            usage: dict[str, int] | None = None
+            counts_map: dict[str, dict[str, tuple[int, int]]] | None = None
+            free_info_map: dict[str, tuple[bool, int | None]] | None = None
+            try:
+                snap_cfg = AppConfig(backup_targets=targets_snapshot)
+                engine = BackupEngine(snap_cfg, StateStore(data_dir), logger=self.logger)
+                free_info_map = {t_path: _drive_free_bytes(t_path) for t_path in targets_snapshot}
+                usage = engine.get_total_backup_usage()
+                counts_map = {g.id: engine.count_versions_detail_per_target(g) for g in games_snapshot}
+            except Exception as exc:
+                self.logger.warning("Target usage refresh failed: %s", exc)
 
             def _apply():
-                self._target_usage_bytes = usage
-                self._game_version_counts = counts_map
-                self._update_target_kpis()
-                for slot in self._game_card_slots[: self._games_packed_count]:
-                    if slot.game and slot.game.id in counts_map and slot.badge_lbl.winfo_exists():
-                        txt, col = self._format_version_badge(counts_map[slot.game.id])
-                        slot.badge_lbl.configure(text=txt, text_color=col)
+                self._usage_refresh_running = False
+                if usage is not None and counts_map is not None and free_info_map is not None:
+                    self._usage_last_refresh_ts = time.monotonic()
+                    self._target_free_info = free_info_map
+                    self._target_usage_bytes = usage
+                    self._game_version_counts = counts_map
+                    self._update_target_kpis()
+                    for slot in self._game_card_slots[: self._games_packed_count]:
+                        if slot.game and slot.game.id in counts_map and slot.badge_lbl.winfo_exists():
+                            txt, col = self._format_version_badge(counts_map[slot.game.id])
+                            slot.badge_lbl.configure(text=txt, text_color=col)
+                if self._usage_refresh_pending:
+                    self._usage_refresh_pending = False
+                    self._refresh_target_usage_async(force=True)
 
+            if self._closing:
+                self._usage_refresh_running = False
+                return
             self._safe_ui(_apply)
 
         threading.Thread(target=_worker, daemon=True).start()
@@ -1986,7 +2149,7 @@ class SaveGuardApp(ctk.CTk):
             also_ignore,
             names_str,
         )
-        self._refresh_games_view(keep_scroll=True)
+        self._refresh_games_view(keep_scroll=True, force_usage=True)
 
     def _delete_game_prompt(self, game: GameEntry) -> None:
         RemoveGameDialog(
@@ -2003,12 +2166,13 @@ class SaveGuardApp(ctk.CTk):
         if not targets:
             return
         if also_ignore:
-            # Direct confirmation with RemoveGameDialog pre-focused or simple single click via dialog
-            RemoveGameDialog(
-                self,
-                targets,
-                on_confirm=lambda ig: self._remove_games_internal(targets, also_ignore=ig),
+            confirmed = messagebox.askyesno(
+                t("btn_bulk_remove_ignore"),
+                t("bulk_remove_ignore_confirm", count=len(targets)),
+                parent=self,
             )
+            if confirmed:
+                self._remove_games_internal(targets, also_ignore=True)
         else:
             RemoveGameDialog(
                 self,
@@ -2021,7 +2185,7 @@ class SaveGuardApp(ctk.CTk):
             self.config.games.append(new_game)
             self.config_manager.save(self.config)
             self.logger.info("Game added: %s (%s)", new_game.name, new_game.source_paths)
-            self._refresh_games_view()
+            self._refresh_games_view(force_usage=True)
 
         GameEditorDialog(
             self,
@@ -2033,18 +2197,20 @@ class SaveGuardApp(ctk.CTk):
         old_name = game.name
 
         def _on_saved(updated: GameEntry) -> None:
+            if old_name != updated.name:
+                engine = BackupEngine(self.config, self.state_store, logger=self.logger)
+                ok, rename_msg = engine.rename_game_backups(updated.id, old_name, updated.name)
+                if not ok:
+                    if rename_msg:
+                        messagebox.showwarning(t("rename_warning_title"), rename_msg, parent=self)
+                    return
             for idx, existing in enumerate(self.config.games):
                 if existing.id == updated.id:
                     self.config.games[idx] = updated
                     break
             self.config_manager.save(self.config)
-            if old_name != updated.name:
-                engine = BackupEngine(self.config, self.state_store, logger=self.logger)
-                ok, rename_msg = engine.rename_game_backups(updated.id, old_name, updated.name)
-                if not ok and rename_msg:
-                    messagebox.showwarning(t("rename_warning_title"), rename_msg, parent=self)
             self.logger.info("Game updated: %s", updated.name)
-            self._refresh_games_view(keep_scroll=True)
+            self._refresh_games_view(keep_scroll=True, force_usage=True)
 
         GameEditorDialog(
             self,
@@ -2114,7 +2280,7 @@ class SaveGuardApp(ctk.CTk):
             errors=len(errors),
         )
         self.status_label.configure(text=summary)
-        self._refresh_games_view(keep_scroll=True)
+        self._refresh_games_view(keep_scroll=True, force_usage=True)
 
         if errors:
             err_lines = []
@@ -2129,7 +2295,14 @@ class SaveGuardApp(ctk.CTk):
             )
         elif backed and self.config.show_notifications:
             names = ", ".join(r.game_name for r in backed[:4])
-            show_windows_toast(t("toast_title_ok"), t("toast_backed_up", count=len(backed), names=names))
+            toast_title = t("toast_title_ok")
+            toast_msg = t("toast_backed_up", count=len(backed), names=names)
+            threading.Thread(
+                target=show_windows_toast,
+                args=(toast_title, toast_msg),
+                kwargs={"logger": self.logger},
+                daemon=True,
+            ).start()
 
     # --------------------------------------------------------- Scanner View
     def _build_scanner_view(self) -> ctk.CTkFrame:
@@ -2476,20 +2649,35 @@ class SaveGuardApp(ctk.CTk):
         self.scan_btn.configure(state="disabled", text=t("btn_scanning"))
         self.scan_status_label.configure(text=t("scanner_starting"))
 
+        games_snapshot = list(self.config.games)
+        ignored_snapshot = list(self.config.ignored_scan_paths)
+        size_warn_snapshot = self.config.size_warning_mb
+        cache_dir = self.config_manager.data_dir
+
         def _worker():
             def _cb(msg: str) -> None:
                 self._safe_ui(lambda m=msg: self.scan_status_label.configure(text=m))
 
-            found = scan_for_game_saves(
-                self.config.games,
-                ignored_paths=self.config.ignored_scan_paths,
-                size_warning_mb=self.config.size_warning_mb,
-                cache_dir=self.config_manager.data_dir,
-                progress_cb=_cb,
-            )
+            try:
+                found = scan_for_game_saves(
+                    games_snapshot,
+                    ignored_paths=ignored_snapshot,
+                    size_warning_mb=size_warn_snapshot,
+                    cache_dir=cache_dir,
+                    progress_cb=_cb,
+                )
+            except Exception as exc:
+                self.logger.exception("Auto-scan failed: %s", exc)
+                self._safe_ui(lambda e=str(exc): self._on_scan_failed(e))
+                return
             self._safe_ui(lambda: self._on_scan_finished(found))
 
         threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_scan_failed(self, err_msg: str) -> None:
+        self._busy_scan = False
+        self.scan_btn.configure(state="normal", text=t("btn_scan_pc"))
+        self.scan_status_label.configure(text=t("scan_error", err=err_msg))
 
     def _sync_scan_candidates_with_config(self) -> None:
         """Keep cached scan results synced after games are deleted or ignored paths changed."""
@@ -2965,8 +3153,48 @@ class SaveGuardApp(ctk.CTk):
             ).pack(pady=32)
             return
 
-        engine = BackupEngine(self.config, self.state_store, logger=self.logger)
-        versions = engine.list_versions(game, include_diffs=True)
+        self._history_render_gen += 1
+        req_gen = self._history_render_gen
+        targets_snapshot = list(self.config.backup_targets)
+        data_dir = self.state_store.data_dir
+
+        ctk.CTkLabel(
+            self.history_list_frame,
+            text=t("history_loading"),
+            text_color=COLOR_MUTED,
+            font=self._f12,
+        ).pack(pady=32)
+
+        def _worker():
+            try:
+                snap_cfg = AppConfig(backup_targets=targets_snapshot)
+                engine = BackupEngine(snap_cfg, StateStore(data_dir), logger=self.logger)
+                versions = engine.list_versions(game, include_diffs=True)
+            except Exception as exc:
+                self.logger.warning("Failed to load backup history for %s: %s", game.name, exc)
+                self._safe_ui(lambda e=str(exc): self._apply_history_error(req_gen, e))
+                return
+            self._safe_ui(lambda: self._apply_history_versions(req_gen, game, versions))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _apply_history_error(self, req_gen: int, err_msg: str) -> None:
+        if req_gen != self._history_render_gen:
+            return
+        for w in self.history_list_frame.winfo_children():
+            w.destroy()
+        ctk.CTkLabel(
+            self.history_list_frame,
+            text=t("history_load_error", err=err_msg),
+            text_color=COLOR_DANGER,
+            font=self._f12,
+        ).pack(pady=32)
+
+    def _apply_history_versions(self, req_gen: int, game: GameEntry, versions: list[VersionInfo]) -> None:
+        if req_gen != self._history_render_gen:
+            return
+        for w in self.history_list_frame.winfo_children():
+            w.destroy()
 
         if not versions:
             ctk.CTkLabel(
@@ -3116,7 +3344,7 @@ class SaveGuardApp(ctk.CTk):
             if ok:
                 self.history_status_label.configure(text=msg, text_color=COLOR_PRIMARY)
                 self._render_history_versions()
-                self._refresh_target_usage_async()
+                self._refresh_target_usage_async(force=True)
             else:
                 messagebox.showerror(t("msg_error"), msg, parent=self)
 
@@ -3125,12 +3353,16 @@ class SaveGuardApp(ctk.CTk):
     def _toggle_version_pin(self, version: VersionInfo) -> None:
         engine = BackupEngine(self.config, self.state_store, logger=self.logger)
         new_pin = not version.pinned
-        engine.update_version_metadata(
-            version.version_path,
-            pinned=new_pin,
-            sync_across_targets=True,
-            game_name=version.game_name,
-        )
+        try:
+            engine.update_version_metadata(
+                version.version_path,
+                pinned=new_pin,
+                sync_across_targets=True,
+                game_name=version.game_name,
+            )
+        except BackupLockError as exc:
+            messagebox.showinfo(t("busy_title"), str(exc), parent=self)
+            return
         self.logger.info(
             "[%s] Version %s %s",
             version.game_name,
@@ -3138,18 +3370,22 @@ class SaveGuardApp(ctk.CTk):
             "pinned" if new_pin else "unpinned",
         )
         self._render_history_versions()
-        self._refresh_target_usage_async()
+        self._refresh_target_usage_async(force=True)
 
     def _open_version_note_dialog(self, version: VersionInfo) -> None:
         def _on_saved(pinned: bool, note: str) -> None:
             engine = BackupEngine(self.config, self.state_store, logger=self.logger)
-            engine.update_version_metadata(
-                version.version_path,
-                pinned=pinned,
-                note=note,
-                sync_across_targets=True,
-                game_name=version.game_name,
-            )
+            try:
+                engine.update_version_metadata(
+                    version.version_path,
+                    pinned=pinned,
+                    note=note,
+                    sync_across_targets=True,
+                    game_name=version.game_name,
+                )
+            except BackupLockError as exc:
+                messagebox.showinfo(t("busy_title"), str(exc), parent=self)
+                return
             self.logger.info(
                 "[%s] Version %s updated (pinned=%s, note=%r)",
                 version.game_name,
@@ -3158,7 +3394,7 @@ class SaveGuardApp(ctk.CTk):
                 note,
             )
             self._render_history_versions()
-            self._refresh_target_usage_async()
+            self._refresh_target_usage_async(force=True)
 
         VersionNoteDialog(self, version, on_save=_on_saved)
 
@@ -3256,6 +3492,9 @@ class SaveGuardApp(ctk.CTk):
             text=t("sidebar_checking"),
             font=ctk.CTkFont(size=13, weight="bold"),
             text_color=COLOR_MUTED,
+            anchor="w",
+            justify="left",
+            wraplength=760,
         )
         self.sched_detail_label.pack(anchor="w", padx=16, pady=(0, 10))
 
@@ -3310,6 +3549,16 @@ class SaveGuardApp(ctk.CTk):
             hover_color=COLOR_DANGER_HOVER,
             command=self._uninstall_scheduler_task,
         ).pack(side="left", padx=4)
+
+        self.sched_repair_btn = ctk.CTkButton(
+            sched_row,
+            text=t("btn_repair_task"),
+            height=34,
+            fg_color=COLOR_AMBER,
+            hover_color=COLOR_AMBER_HOVER,
+            font=self._f12b,
+            command=self._repair_scheduler_task,
+        )
 
         # Section 2: Backup Targets
         targets_card = ctk.CTkFrame(
@@ -3666,7 +3915,7 @@ class SaveGuardApp(ctk.CTk):
                 added_ignored,
             )
             self._populate_settings_form()
-            self._refresh_games_view()
+            self._refresh_games_view(force_usage=True)
             messagebox.showinfo(
                 t("profile_imported_title"),
                 t("profile_imported_body", games=added_games, ignored=added_ignored),
@@ -3858,10 +4107,12 @@ class SaveGuardApp(ctk.CTk):
         if self._task_status.installed and (
             self._task_status.delay_minutes != delay_min
             or self._task_status.repeat_interval_hours != repeat_hours
+            or self._task_health.needs_repair
         ):
             ok_sched, sched_msg = install_task(
                 delay_minutes=delay_min,
                 repeat_interval_hours=repeat_hours,
+                language=self.config.language,
             )
             if ok_sched:
                 if repeat_hours > 0:
@@ -3871,19 +4122,31 @@ class SaveGuardApp(ctk.CTk):
                 self._refresh_task_status_async()
             else:
                 extra_msg = t("settings_sched_sync_fail", msg=sched_msg)
+        elif self.data_dir is None:
+            update_launcher_language(self.config.language)
 
         messagebox.showinfo(t("msg_saved_title"), t("settings_saved_body") + extra_msg, parent=self)
-        self._refresh_games_view()
+        self._refresh_games_view(force_usage=True)
 
     def _refresh_task_status_async(self) -> None:
+        last_run_at = self.state_store.last_run_at
+        rep_hours = self.config.repeat_interval_hours
+
         def _worker():
             st = get_task_status()
-            self._safe_ui(lambda: self._apply_task_status(st))
+            health = evaluate_task_health(
+                st,
+                last_run_at=last_run_at,
+                repeat_interval_hours=rep_hours,
+            )
+            self._safe_ui(lambda: self._apply_task_status(st, health))
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    def _apply_task_status(self, st: TaskStatus) -> None:
+    def _apply_task_status(self, st: TaskStatus, health: TaskHealth) -> None:
         self._task_status = st
+        self._task_health = health
+        self._task_status_loaded = True
         self._update_scheduler_badges()
 
     @staticmethod
@@ -3897,50 +4160,186 @@ class SaveGuardApp(ctk.CTk):
         return clean[:16]
 
     def _update_scheduler_badges(self) -> None:
-        st = self._task_status
-        if st.installed and st.enabled:
-            delay = st.delay_minutes or self.config.startup_delay_minutes
-            rep = st.repeat_interval_hours
-            last_s = self._compact_sched_time(st.last_run_time)
-            next_s = self._compact_sched_time(st.next_run_time)
-            if last_s and next_s:
-                timing_txt = t("sched_last_and_next", last=last_s, next=next_s)
-            elif next_s:
-                timing_txt = t("sched_next_run", time=next_s)
-            elif last_s:
-                timing_txt = t("sched_last_run", time=last_s)
-            else:
-                timing_txt = t("sched_next_logon")
+        if not self._task_status_loaded:
+            self.sidebar_task_card.configure(border_color=COLOR_BORDER)
+            self.sidebar_task_label.configure(text=t("sidebar_checking"), text_color=COLOR_MUTED)
+            self.kpi_sched_val.configure(text=t("sidebar_checking"), text_color=COLOR_MUTED)
+            self.kpi_sched_sub.configure(text="")
+            self.sched_detail_label.configure(text=t("sidebar_checking"), text_color=COLOR_MUTED)
+            self.task_health_banner.grid_remove()
+            self.sched_repair_btn.pack_forget()
+            return
 
-            if rep > 0:
-                sidebar_txt = t("sched_active_short_repeat", delay=delay, hours=rep)
-                if next_s:
-                    sidebar_txt += f"\n{t('sched_next_run', time=next_s)}"
-                self.sidebar_task_label.configure(
-                    text=sidebar_txt,
-                    text_color=COLOR_PRIMARY,
-                )
-                self.kpi_sched_val.configure(
-                    text=t("sched_active_kpi_repeat", delay=delay, hours=rep),
-                    text_color=COLOR_PRIMARY,
-                )
-                self.sched_detail_label.configure(
-                    text=t("sched_detail_active_repeat", delay=delay, hours=rep, last=timing_txt),
-                    text_color=COLOR_PRIMARY,
-                )
-            else:
-                self.sidebar_task_label.configure(text=t("sched_active_short", delay=delay), text_color=COLOR_PRIMARY)
-                self.kpi_sched_val.configure(text=t("sched_active_kpi", delay=delay), text_color=COLOR_PRIMARY)
-                self.sched_detail_label.configure(
-                    text=t("sched_detail_active", delay=delay, last=timing_txt),
-                    text_color=COLOR_PRIMARY,
-                )
-            self.kpi_sched_sub.configure(text=timing_txt)
-        else:
+        st = self._task_status
+        health = self._task_health
+
+        # Re-check backup freshness cheaply after local runs without probing disk paths on UI thread
+        stale_now = compute_stale_backup_hours(
+            self.state_store.last_run_at,
+            self.config.repeat_interval_hours,
+        )
+        effective_status = health.status
+        if effective_status == "warning" and health.issues == ["stale_backup"] and stale_now is None:
+            effective_status = "ok"
+
+        if not st.installed:
+            self.sidebar_task_card.configure(border_color=COLOR_BORDER)
             self.sidebar_task_label.configure(text=t("sched_inactive_short"), text_color=COLOR_AMBER)
             self.kpi_sched_val.configure(text=t("sched_inactive_short"), text_color=COLOR_AMBER)
             self.kpi_sched_sub.configure(text=t("sched_inactive_sub"))
             self.sched_detail_label.configure(text=t("sched_detail_inactive"), text_color=COLOR_AMBER)
+            self.task_health_banner.grid_remove()
+            self.sched_repair_btn.pack_forget()
+            return
+
+        delay = st.delay_minutes or self.config.startup_delay_minutes
+        rep = st.repeat_interval_hours
+        last_s = self._compact_sched_time(st.last_run_time)
+        next_s = self._compact_sched_time(st.next_run_time)
+        if last_s and next_s:
+            timing_txt = t("sched_last_and_next", last=last_s, next=next_s)
+        elif next_s:
+            timing_txt = t("sched_next_run", time=next_s)
+        elif last_s:
+            timing_txt = t("sched_last_run", time=last_s)
+        else:
+            timing_txt = t("sched_next_logon")
+
+        mode_tag = t("sched_launcher_active_tag") if health.uses_launcher else t("sched_launcher_legacy_tag")
+        extra_lines: list[str] = []
+        if health.target_dir:
+            extra_lines.append(t("sched_target_label", path=health.target_dir))
+        if health.result_hint:
+            extra_lines.append(t("sched_result_label", hint=health.result_hint))
+
+        if effective_status == "error":
+            self.sidebar_task_card.configure(border_color=COLOR_DANGER)
+            self.sidebar_task_label.configure(text=t("sched_error_short"), text_color=COLOR_DANGER)
+            self.kpi_sched_val.configure(text=t("sched_error_kpi"), text_color=COLOR_DANGER)
+            self.kpi_sched_sub.configure(text=(health.result_hint or health.summary)[:70])
+            detail_lines = [t("sched_detail_issue", state=t("sched_error_kpi").upper(), detail=health.detail)]
+            detail_lines.extend(extra_lines)
+            self.sched_detail_label.configure(text="\n".join(detail_lines), text_color=COLOR_DANGER)
+
+            self.task_health_banner.configure(border_color=COLOR_DANGER)
+            self.task_banner_title.configure(text=t("sched_banner_error_title"), text_color=COLOR_DANGER)
+            self.task_banner_detail.configure(text=health.detail or health.result_hint)
+            self.task_banner_repair_btn.configure(fg_color=COLOR_DANGER, hover_color=COLOR_DANGER_HOVER)
+            if health.needs_repair:
+                self.task_banner_repair_btn.pack(side="left", padx=(0, 6))
+                self.sched_repair_btn.configure(fg_color=COLOR_DANGER, hover_color=COLOR_DANGER_HOVER)
+                self.sched_repair_btn.pack(side="left", padx=4)
+            else:
+                self.task_banner_repair_btn.pack_forget()
+                self.sched_repair_btn.pack_forget()
+            if "last_run_failed" in health.issues:
+                self.task_banner_secondary_btn.configure(
+                    text=t("btn_open_logs"),
+                    command=lambda: self._show_tab("logs"),
+                )
+            else:
+                self.task_banner_secondary_btn.configure(
+                    text=t("btn_open_schedule"),
+                    command=lambda: self._show_tab("settings"),
+                )
+            self.task_health_banner.grid()
+            return
+
+        if effective_status in ("disabled", "warning"):
+            is_dis = (effective_status == "disabled")
+            self.sidebar_task_card.configure(border_color=COLOR_AMBER)
+            self.sidebar_task_label.configure(
+                text=t("sched_disabled_short" if is_dis else "sched_warning_short"),
+                text_color=COLOR_AMBER,
+            )
+            self.kpi_sched_val.configure(
+                text=t("sched_disabled_kpi" if is_dis else "sched_warning_kpi"),
+                text_color=COLOR_AMBER,
+            )
+            self.kpi_sched_sub.configure(text=(health.summary or timing_txt)[:70])
+            state_lbl = t("sched_disabled_kpi" if is_dis else "sched_warning_kpi").upper()
+            detail_lines = [t("sched_detail_issue", state=state_lbl, detail=health.detail)]
+            detail_lines.extend(extra_lines)
+            self.sched_detail_label.configure(text="\n".join(detail_lines), text_color=COLOR_AMBER)
+
+            self.task_health_banner.configure(border_color=COLOR_AMBER)
+            self.task_banner_title.configure(
+                text=t("sched_banner_disabled_title" if is_dis else "sched_banner_warn_title"),
+                text_color=COLOR_AMBER,
+            )
+            self.task_banner_detail.configure(text=health.detail or timing_txt)
+            self.task_banner_repair_btn.configure(fg_color=COLOR_AMBER, hover_color=COLOR_AMBER_HOVER)
+            if health.needs_repair:
+                self.task_banner_repair_btn.pack(side="left", padx=(0, 6))
+                self.sched_repair_btn.configure(fg_color=COLOR_AMBER, hover_color=COLOR_AMBER_HOVER)
+                self.sched_repair_btn.pack(side="left", padx=4)
+            else:
+                self.task_banner_repair_btn.pack_forget()
+                self.sched_repair_btn.pack_forget()
+            if "last_run_failed" in health.issues:
+                self.task_banner_secondary_btn.configure(
+                    text=t("btn_open_logs"),
+                    command=lambda: self._show_tab("logs"),
+                )
+            else:
+                self.task_banner_secondary_btn.configure(
+                    text=t("btn_open_schedule"),
+                    command=lambda: self._show_tab("settings"),
+                )
+            self.task_health_banner.grid()
+            return
+
+        # Healthy ("ok" or "running")
+        self.sidebar_task_card.configure(border_color=COLOR_BORDER)
+        self.task_health_banner.grid_remove()
+        self.sched_repair_btn.pack_forget()
+        if rep > 0:
+            sidebar_txt = (
+                t("sched_running_short")
+                if effective_status == "running"
+                else t("sched_active_short_repeat", delay=delay, hours=rep)
+            )
+            if next_s:
+                sidebar_txt += f"\n{t('sched_next_run', time=next_s)}"
+            self.sidebar_task_label.configure(text=sidebar_txt, text_color=COLOR_PRIMARY)
+            self.kpi_sched_val.configure(
+                text=t("sched_active_kpi_repeat", delay=delay, hours=rep),
+                text_color=COLOR_PRIMARY,
+            )
+            base_detail = t("sched_detail_active_repeat", delay=delay, hours=rep, last=timing_txt)
+        else:
+            sidebar_txt = (
+                t("sched_running_short")
+                if effective_status == "running"
+                else t("sched_active_short", delay=delay)
+            )
+            self.sidebar_task_label.configure(text=sidebar_txt, text_color=COLOR_PRIMARY)
+            self.kpi_sched_val.configure(text=t("sched_active_kpi", delay=delay), text_color=COLOR_PRIMARY)
+            base_detail = t("sched_detail_active", delay=delay, last=timing_txt)
+
+        detail_lines = [f"{base_detail}  •  {mode_tag}"]
+        detail_lines.extend(extra_lines)
+        self.sched_detail_label.configure(text="\n".join(detail_lines), text_color=COLOR_PRIMARY)
+        self.kpi_sched_sub.configure(text=timing_txt)
+
+    def _repair_scheduler_task(self) -> None:
+        delay = max(1, int(self._task_status.delay_minutes or self.config.startup_delay_minutes or 5))
+        repeat_hours = max(0, int(self._task_status.repeat_interval_hours or self.config.repeat_interval_hours or 0))
+        self.config.startup_delay_minutes = delay
+        self.config.repeat_interval_hours = repeat_hours
+        self.config_manager.save(self.config)
+        ok, msg = install_task(
+            delay_minutes=delay,
+            repeat_interval_hours=repeat_hours,
+            language=self.config.language,
+        )
+        if ok:
+            self.logger.info(msg)
+            messagebox.showinfo(t("task_repaired_title"), msg, parent=self)
+        else:
+            self.logger.error(msg)
+            messagebox.showerror(t("task_error_title"), msg, parent=self)
+        self._refresh_task_status_async()
 
     def _install_scheduler_task(self) -> None:
         try:
@@ -3953,7 +4352,11 @@ class SaveGuardApp(ctk.CTk):
         self.config.startup_delay_minutes = delay
         self.config.repeat_interval_hours = repeat_hours
         self.config_manager.save(self.config)
-        ok, msg = install_task(delay_minutes=delay, repeat_interval_hours=repeat_hours)
+        ok, msg = install_task(
+            delay_minutes=delay,
+            repeat_interval_hours=repeat_hours,
+            language=self.config.language,
+        )
         if ok:
             self.logger.info(msg)
             messagebox.showinfo(t("task_installed_title"), msg, parent=self)
@@ -4039,7 +4442,17 @@ class SaveGuardApp(ctk.CTk):
         self.logs_textbox.delete("1.0", "end")
         if log_path.exists():
             try:
-                lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+                max_tail_bytes = 128 * 1024
+                with log_path.open("rb") as fh:
+                    fh.seek(0, os.SEEK_END)
+                    size = fh.tell()
+                    offset = max(0, size - max_tail_bytes)
+                    fh.seek(offset)
+                    raw = fh.read()
+                text = raw.decode("utf-8", errors="replace")
+                lines = text.splitlines()
+                if offset > 0 and lines:
+                    lines = lines[1:]  # Drop potentially truncated leading line
                 tail = "\n".join(lines[-400:])
                 self.logs_textbox.insert("1.0", tail or t("logs_empty"))
                 self.logs_textbox.see("end")

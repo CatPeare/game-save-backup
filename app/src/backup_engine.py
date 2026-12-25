@@ -38,6 +38,7 @@ from .config import (
     resolve_restore_target_path,
     sanitize_folder_name,
     win_long_path,
+    win_walk_root,
 )
 from .hasher import (
     SnapshotFile,
@@ -111,8 +112,10 @@ def _copy_file_readonly_safe(src: Path, dst: Path, *, retry_delay: float = 2.0) 
 def paths_overlap(path_a: Path | str, path_b: Path | str) -> bool:
     """Return True if path_a and path_b are equal or one is nested inside the other."""
     try:
-        a = Path(os.path.normcase(os.path.normpath(os.path.abspath(str(path_a)))))
-        b = Path(os.path.normcase(os.path.normpath(os.path.abspath(str(path_b)))))
+        exp_a = os.path.expandvars(os.path.expanduser(str(path_a)))
+        exp_b = os.path.expandvars(os.path.expanduser(str(path_b)))
+        a = Path(os.path.normcase(os.path.normpath(os.path.abspath(exp_a))))
+        b = Path(os.path.normcase(os.path.normpath(os.path.abspath(exp_b))))
         return a == b or a.is_relative_to(b) or b.is_relative_to(a)
     except (ValueError, OSError):
         return False
@@ -120,10 +123,12 @@ def paths_overlap(path_a: Path | str, path_b: Path | str) -> bool:
 
 def _rename_dir_with_retry(src: Path, dst: Path, *, retries: int = 3) -> None:
     """Atomically rename a directory with brief retries against transient Windows Defender locks."""
+    src_long = win_long_path(src)
+    dst_long = win_long_path(dst)
     delays = (0.2, 0.5, 1.0)
     for attempt in range(retries + 1):
         try:
-            os.replace(src, dst)
+            os.replace(src_long, dst_long)
             return
         except PermissionError:
             if attempt < retries:
@@ -167,14 +172,15 @@ def _check_free_space(target_root: Path, needed_bytes: int, min_free_mb: int) ->
 
 def _cleanup_stale_staging(game_dir: Path, max_age_seconds: int = 3600) -> None:
     """Remove abandoned `.staging_*` directories left by a prior crash/power loss."""
-    if not game_dir.exists():
+    if not _lp_exists(game_dir):
         return
     now = time.time()
     try:
-        for child in game_dir.iterdir():
-            if child.is_dir() and child.name.startswith(STAGING_PREFIX):
+        for child_long in Path(win_walk_root(game_dir)).iterdir():
+            if child_long.is_dir() and child_long.name.startswith(STAGING_PREFIX):
+                child = game_dir / child_long.name
                 try:
-                    age = now - child.stat().st_mtime
+                    age = now - os.stat(win_long_path(child)).st_mtime
                     if age > max_age_seconds:
                         remove_tree_safe(child)
                 except OSError:
@@ -193,17 +199,18 @@ def _version_sort_key(name: str) -> tuple[str, int, str]:
 
 def _list_version_dirs(game_dir: Path) -> list[Path]:
     """Return valid backup version directories sorted newest-first."""
-    if not game_dir.exists():
+    if not _lp_exists(game_dir):
         return []
     versions: list[Path] = []
     try:
-        for child in game_dir.iterdir():
-            if not child.is_dir():
+        for child_long in Path(win_walk_root(game_dir)).iterdir():
+            if not child_long.is_dir():
                 continue
-            name = child.name
+            name = child_long.name
             if name.startswith(STAGING_PREFIX) or name.startswith(PRE_RESTORE_PREFIX):
                 continue
-            if VERSION_DIR_RE.match(name) or (child / META_FILENAME).exists():
+            child = game_dir / name
+            if VERSION_DIR_RE.match(name) or _lp_exists(child / META_FILENAME):
                 versions.append(child)
     except OSError:
         return []
@@ -214,10 +221,11 @@ def _list_version_dirs(game_dir: Path) -> list[Path]:
 def _read_version_meta(ver_dir: Path) -> dict[str, Any]:
     """Safely read `_backup_meta.json` from a version folder."""
     meta_path = ver_dir / META_FILENAME
-    if not meta_path.exists():
+    if not _lp_exists(meta_path):
         return {}
     try:
-        raw = json.loads(meta_path.read_text(encoding="utf-8"))
+        with open(win_long_path(meta_path), "r", encoding="utf-8") as fh:
+            raw = json.load(fh)
         return raw if isinstance(raw, dict) else {}
     except Exception:
         return {}
@@ -259,7 +267,7 @@ def _dir_size_and_count(directory: Path) -> tuple[int, int]:
     """Count files and bytes in a directory (excluding metadata file)."""
     count = 0
     total = 0
-    for root, _, filenames in os.walk(directory):
+    for root, _, filenames in os.walk(win_walk_root(directory)):
         for fname in filenames:
             if fname == META_FILENAME:
                 continue
@@ -272,15 +280,29 @@ def _dir_size_and_count(directory: Path) -> tuple[int, int]:
     return count, total
 
 
+def _lp_exists(path: Path | str) -> bool:
+    return os.path.exists(win_long_path(path))
+
+
+def _lp_is_dir(path: Path | str) -> bool:
+    return os.path.isdir(win_long_path(path))
+
+
+def _lp_is_file(path: Path | str) -> bool:
+    return os.path.isfile(win_long_path(path))
+
+
 def _quick_version_file_map(ver_dir: Path) -> dict[str, str]:
     """Build lightweight relative-path -> 'size:mtime_ns' map for legacy versions lacking `file_hashes`."""
     mapping: dict[str, str] = {}
-    if not ver_dir.exists():
+    if not _lp_exists(ver_dir):
         return mapping
     try:
-        for root, _, filenames in os.walk(ver_dir):
+        walk_root = win_walk_root(ver_dir)
+        walk_root_p = Path(walk_root)
+        for root, _, filenames in os.walk(walk_root):
             root_p = Path(root)
-            rel_root = root_p.relative_to(ver_dir)
+            rel_root = root_p.relative_to(walk_root_p)
             for fname in filenames:
                 if fname == META_FILENAME and rel_root == Path("."):
                     continue
@@ -355,7 +377,7 @@ class BackupEngine:
         if not last_path_str:
             return True, None
         last_path = Path(last_path_str)
-        if not last_path.exists() or not last_path.is_dir():
+        if not _lp_exists(last_path) or not _lp_is_dir(last_path):
             return True, None
         expected_game_dir = Path(target_root) / sanitize_folder_name(game.name)
         try:
@@ -372,8 +394,24 @@ class BackupEngine:
         game_id: str,
         old_name: str,
         new_name: str,
+        *,
+        use_lock: bool = True,
     ) -> tuple[bool, str]:
         """Migrate existing backup folder(s) and state paths when a game is renamed."""
+        if use_lock:
+            try:
+                with BackupLock(self.state_store.data_dir):
+                    return self._rename_game_backups_locked(game_id, old_name, new_name)
+            except BackupLockError as exc:
+                return False, str(exc)
+        return self._rename_game_backups_locked(game_id, old_name, new_name)
+
+    def _rename_game_backups_locked(
+        self,
+        game_id: str,
+        old_name: str,
+        new_name: str,
+    ) -> tuple[bool, str]:
         old_safe = sanitize_folder_name(old_name)
         new_safe = sanitize_folder_name(new_name)
         if old_safe.lower() == new_safe.lower():
@@ -384,31 +422,45 @@ class BackupEngine:
             self.state_store.save()
             return True, ""
 
+        # Pre-check all targets BEFORE moving any folder so partial split-brain renames cannot occur
+        planned: list[tuple[str, Path, Path]] = []
         conflicts: list[str] = []
-        moved: list[str] = []
         for target_root_str in self.config.backup_targets:
             target_root = Path(target_root_str)
             if not _is_target_drive_available(target_root):
                 continue
             old_dir = target_root / old_safe
             new_dir = target_root / new_safe
-            if not old_dir.exists():
+            if not _lp_exists(old_dir):
                 continue
-            if new_dir.exists():
+            if _lp_exists(new_dir):
                 conflicts.append(str(new_dir))
                 continue
-            try:
-                _rename_dir_with_retry(old_dir, new_dir)
-                self.state_store.update_game_rename(game_id, new_name, target_root_str, new_dir)
-                moved.append(str(new_dir))
-                self.logger.info("Backup folder moved: %s -> %s", old_dir, new_dir)
-            except OSError as exc:
-                conflicts.append(f"{old_dir} ({exc})")
+            planned.append((target_root_str, old_dir, new_dir))
 
-        self.state_store.save()
         if conflicts:
             return False, t("err_rename_conflicts", conflicts=", ".join(conflicts))
-        if moved:
+
+        moved_pairs: list[tuple[str, Path, Path]] = []
+        for target_root_str, old_dir, new_dir in planned:
+            try:
+                _rename_dir_with_retry(old_dir, new_dir)
+                moved_pairs.append((target_root_str, old_dir, new_dir))
+            except OSError as exc:
+                # Roll back previously moved targets to avoid split-brain across drives
+                for _, prev_old, prev_new in reversed(moved_pairs):
+                    try:
+                        _rename_dir_with_retry(prev_new, prev_old)
+                    except OSError as rb_err:
+                        self.logger.error("Rename rollback failed (%s -> %s): %s", prev_new, prev_old, rb_err)
+                return False, t("err_rename_conflicts", conflicts=f"{old_dir} ({exc})")
+
+        for target_root_str, old_dir, new_dir in moved_pairs:
+            self.state_store.update_game_rename(game_id, new_name, target_root_str, new_dir)
+            self.logger.info("Backup folder moved: %s -> %s", old_dir, new_dir)
+
+        self.state_store.save()
+        if moved_pairs:
             return True, t("msg_rename_moved", name=new_safe)
         return True, ""
 
@@ -480,7 +532,7 @@ class BackupEngine:
         staging_dir = game_dir / f"{STAGING_PREFIX}{base_timestamp}_{uuid.uuid4().hex[:6]}"
 
         try:
-            game_dir.mkdir(parents=True, exist_ok=True)
+            os.makedirs(win_long_path(game_dir), exist_ok=True)
             _cleanup_stale_staging(game_dir)
 
             existing_before = _list_version_dirs(game_dir)
@@ -491,7 +543,7 @@ class BackupEngine:
                 if isinstance(raw_fh, dict):
                     prev_file_hashes = {str(k): str(v) for k, v in raw_fh.items() if isinstance(v, str)}
 
-            staging_dir.mkdir(parents=True, exist_ok=False)
+            os.makedirs(win_long_path(staging_dir), exist_ok=False)
 
             hardlinked_count = 0
             copied_bytes = 0
@@ -537,10 +589,8 @@ class BackupEngine:
                 ],
                 "file_hashes": new_file_hashes,
             }
-            (staging_dir / META_FILENAME).write_text(
-                json.dumps(meta_payload, ensure_ascii=False, indent=2),
-                encoding="utf-8",
-            )
+            with open(win_long_path(staging_dir / META_FILENAME), "w", encoding="utf-8") as fh:
+                fh.write(json.dumps(meta_payload, ensure_ascii=False, indent=2))
 
             version_name = _pick_version_name(game_dir, base_timestamp)
             final_dir = game_dir / version_name
@@ -618,6 +668,7 @@ class BackupEngine:
         *,
         force: bool = False,
         progress_cb: ProgressCallback | None = None,
+        save_state: bool = True,
     ) -> GameBackupResult:
         """Scan a game's save folder(s) and copy/hardlink to all configured targets concurrently if changed."""
         if progress_cb:
@@ -718,9 +769,12 @@ class BackupEngine:
             ]
             return GameBackupResult(game_id=game.id, game_name=game.name, outcomes=outcomes)
 
-        self.state_store.set_cached_digest(
-            game.id, game.name, snapshot.stat_signature, snapshot.digest
-        )
+        prev_cached = self.state_store.get_cached_digest(game.id, snapshot.stat_signature)
+        digest_cache_changed = (prev_cached != snapshot.digest)
+        if digest_cache_changed:
+            self.state_store.set_cached_digest(
+                game.id, game.name, snapshot.stat_signature, snapshot.digest
+            )
 
         now_dt = datetime.now()
         base_timestamp = now_dt.strftime("%Y-%m-%d_%H-%M-%S")
@@ -824,7 +878,8 @@ class BackupEngine:
                 stat_signature=upd["stat_signature"],
             )
 
-        self.state_store.save()
+        if state_updates or (save_state and digest_cache_changed):
+            self.state_store.save()
         ordered_outcomes = [outcomes_by_idx[i] for i in range(len(self.config.backup_targets))]
         return GameBackupResult(
             game_id=game.id,
@@ -854,7 +909,14 @@ class BackupEngine:
             for idx, game in enumerate(selected, start=1):
                 if progress_cb:
                     progress_cb(f"[{idx}/{len(selected)}] {game.name}")
-                results.append(self.backup_game(game, force=force, progress_cb=progress_cb))
+                results.append(
+                    self.backup_game(
+                        game,
+                        force=force,
+                        progress_cb=progress_cb,
+                        save_state=False,
+                    )
+                )
 
             backed_up_count = sum(1 for r in results if r.any_backed_up)
             unchanged_count = sum(1 for r in results if r.all_unchanged)
@@ -878,8 +940,35 @@ class BackupEngine:
         note: str | None = None,
         sync_across_targets: bool = False,
         game_name: str | None = None,
+        use_lock: bool = True,
     ) -> list[str]:
         """Pin/unpin or update the user note on a backup version (optionally syncing C: & D: copies)."""
+        if use_lock:
+            with BackupLock(self.state_store.data_dir):
+                return self._update_version_metadata_locked(
+                    version_path,
+                    pinned=pinned,
+                    note=note,
+                    sync_across_targets=sync_across_targets,
+                    game_name=game_name,
+                )
+        return self._update_version_metadata_locked(
+            version_path,
+            pinned=pinned,
+            note=note,
+            sync_across_targets=sync_across_targets,
+            game_name=game_name,
+        )
+
+    def _update_version_metadata_locked(
+        self,
+        version_path: Path | str,
+        *,
+        pinned: bool | None = None,
+        note: str | None = None,
+        sync_across_targets: bool = False,
+        game_name: str | None = None,
+    ) -> list[str]:
         primary_dir = Path(version_path)
         target_dirs: list[Path] = []
         seen_norms: set[str] = set()
@@ -1166,7 +1255,7 @@ class BackupEngine:
             total = 0
             seen_hardlink_inodes: set[tuple[int, int]] = set()
             try:
-                for root, _, filenames in os.walk(target_root):
+                for root, _, filenames in os.walk(win_walk_root(target_root)):
                     for fname in filenames:
                         try:
                             st = os.stat(win_long_path(Path(root) / fname))
@@ -1215,7 +1304,7 @@ class BackupEngine:
         roots_override: dict[str, Path] | None = None,
     ) -> RestoreResult:
         ver_dir = Path(version.version_path)
-        if not ver_dir.exists():
+        if not _lp_exists(ver_dir):
             return RestoreResult(
                 success=False,
                 message=t("err_restore_missing_dir", path=ver_dir),
@@ -1240,6 +1329,53 @@ class BackupEngine:
                     message=t("err_paths_overlap", target=str(target_path)),
                 )
 
+        # Pre-validate that every mapped backup subfolder/file exists and is readable BEFORE touching live saves
+        files_to_restore = 0
+        for entry, orig_path, _ in resolved_entries:
+            subdir = entry["subdir"]
+            is_file = bool(entry.get("is_file", False))
+            backup_sub = ver_dir / subdir
+            if not _lp_exists(backup_sub) or not _lp_is_dir(backup_sub):
+                return RestoreResult(
+                    success=False,
+                    message=t("err_restore_missing_source_sub", path=str(backup_sub)),
+                )
+            if is_file:
+                src_file = backup_sub / orig_path.name
+                if not _lp_exists(src_file) or not _lp_is_file(src_file):
+                    return RestoreResult(
+                        success=False,
+                        message=t("err_restore_missing_source_sub", path=str(src_file)),
+                    )
+                try:
+                    with open(win_long_path(src_file), "rb"):
+                        pass
+                except OSError as exc:
+                    return RestoreResult(
+                        success=False,
+                        message=t("err_restore_missing_source_sub", path=f"{src_file} ({exc})"),
+                    )
+                files_to_restore += 1
+            else:
+                for root, _, filenames in os.walk(win_walk_root(backup_sub)):
+                    for fname in filenames:
+                        src_f = Path(root) / fname
+                        try:
+                            with open(str(src_f), "rb"):
+                                pass
+                        except OSError as exc:
+                            return RestoreResult(
+                                success=False,
+                                message=t("err_restore_missing_source_sub", path=f"{src_f} ({exc})"),
+                            )
+                        files_to_restore += 1
+
+        if files_to_restore == 0:
+            return RestoreResult(
+                success=False,
+                message=t("err_restore_empty"),
+            )
+
         safety_path_str: str | None = None
         if create_safety_backup:
             ts = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
@@ -1248,19 +1384,21 @@ class BackupEngine:
                 copied_any = False
                 for entry, orig_path, _ in resolved_entries:
                     subdir = entry["subdir"]
-                    if not orig_path.exists():
+                    if not _lp_exists(orig_path):
                         continue
-                    if orig_path.is_file():
+                    if _lp_is_file(orig_path):
                         _copy_file_readonly_safe(
                             orig_path,
                             safety_dir / subdir / orig_path.name,
                             retry_delay=self.retry_delay,
                         )
                         copied_any = True
-                    elif orig_path.is_dir():
-                        for root, _, filenames in os.walk(orig_path):
+                    elif _lp_is_dir(orig_path):
+                        walk_orig = win_walk_root(orig_path)
+                        walk_orig_p = Path(walk_orig)
+                        for root, _, filenames in os.walk(walk_orig):
                             root_p = Path(root)
-                            rel_root = root_p.relative_to(orig_path)
+                            rel_root = root_p.relative_to(walk_orig_p)
                             for fname in filenames:
                                 src_f = root_p / fname
                                 dst_f = safety_dir / subdir / rel_root / fname
@@ -1291,18 +1429,17 @@ class BackupEngine:
                 subdir = entry["subdir"]
                 is_file = bool(entry.get("is_file", False))
                 backup_sub = ver_dir / subdir
-                if not backup_sub.exists():
+                if not _lp_exists(backup_sub):
                     continue
 
                 if is_file:
                     src_file = backup_sub / orig_path.name
-                    if src_file.exists():
-                        _copy_file_readonly_safe(src_file, orig_path, retry_delay=self.retry_delay)
-                        restored_files += 1
-                        restored_paths.append(str(orig_path))
+                    _copy_file_readonly_safe(src_file, orig_path, retry_delay=self.retry_delay)
+                    restored_files += 1
+                    restored_paths.append(str(orig_path))
                 else:
-                    if clean_restore and orig_path.exists():
-                        for child in list(orig_path.iterdir()):
+                    if clean_restore and _lp_exists(orig_path):
+                        for child in list(Path(win_walk_root(orig_path)).iterdir()):
                             if child.is_dir():
                                 remove_tree_safe(child)
                             else:
@@ -1311,10 +1448,12 @@ class BackupEngine:
                                 except OSError:
                                     pass
                                 os.unlink(win_long_path(child))
-                    orig_path.mkdir(parents=True, exist_ok=True)
-                    for root, _, filenames in os.walk(backup_sub):
+                    os.makedirs(win_walk_root(orig_path), exist_ok=True)
+                    walk_sub = win_walk_root(backup_sub)
+                    walk_sub_p = Path(walk_sub)
+                    for root, _, filenames in os.walk(walk_sub):
                         root_p = Path(root)
-                        rel_root = root_p.relative_to(backup_sub)
+                        rel_root = root_p.relative_to(walk_sub_p)
                         for fname in filenames:
                             src_f = root_p / fname
                             dst_f = orig_path / rel_root / fname
@@ -1323,6 +1462,8 @@ class BackupEngine:
                     restored_paths.append(str(orig_path))
         except Exception as exc:
             msg = t("err_restore_failed", err=exc)
+            if safety_path_str:
+                msg += t("msg_restore_safety_suffix", path=safety_path_str)
             self.logger.error("[%s] %s", version.game_name, msg)
             return RestoreResult(
                 success=False,

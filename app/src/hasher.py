@@ -10,7 +10,7 @@ from pathlib import Path
 import time
 from typing import Sequence
 
-from .config import win_long_path
+from .config import win_long_path, win_walk_root
 from .i18n import t
 
 
@@ -166,9 +166,11 @@ def scan_sources(
                 files.append(SnapshotFile(src_idx, expanded, rel, st.st_size, st.st_mtime_ns))
                 total_bytes += st.st_size
         elif expanded.is_dir():
-            for root, dirnames, filenames in os.walk(expanded):
+            walk_root = win_walk_root(expanded)
+            walk_root_path = Path(walk_root)
+            for root, dirnames, filenames in os.walk(walk_root):
                 root_path = Path(root)
-                rel_root = root_path.relative_to(expanded)
+                rel_root = root_path.relative_to(walk_root_path)
 
                 kept_dirs = []
                 for d in sorted(dirnames, key=str.lower):
@@ -181,9 +183,9 @@ def scan_sources(
                     rel_file = rel_root / fname if rel_root != Path(".") else Path(fname)
                     if should_exclude(rel_file, exclude_patterns):
                         continue
-                    abs_file = root_path / fname
+                    abs_file = expanded / rel_file
                     try:
-                        st = os.stat(win_long_path(abs_file))
+                        st = os.stat(win_long_path(root_path / fname))
                     except OSError:
                         continue
                     files.append(SnapshotFile(src_idx, abs_file, rel_file, st.st_size, st.st_mtime_ns))

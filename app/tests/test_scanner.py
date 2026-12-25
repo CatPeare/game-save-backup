@@ -244,3 +244,100 @@ def test_scanner_filters_publisher_noise_and_suppresses_nested_duplicates(tmp_pa
     assert "Social Club" not in names
     assert "Launcher" not in names
     assert "Stray" in names
+
+
+def test_scanner_detects_local_root_nuts_and_it_takes_two_without_app_noise(tmp_path: Path):
+    local = tmp_path / "Local"
+    itt = local / "ItTakesTwo"
+    itt.mkdir(parents=True)
+    (itt / "SaveData.Nuts").write_bytes(b"cody_and_may")
+
+    custom_local = local / "CustomCoop"
+    custom_local.mkdir(parents=True)
+    (custom_local / "progress.nuts").write_bytes(b"coop")
+
+    noisy_app = local / "RandomElectronApp"
+    noisy_app.mkdir(parents=True)
+    (noisy_app / "settings.json").write_text("{}", encoding="utf-8")
+
+    roots = {
+        "home": [tmp_path],
+        "documents": [],
+        "saved_games": [],
+        "local": [local],
+        "locallow": [],
+        "roaming": [],
+    }
+    candidates = scan_for_game_saves(roots_override=roots, include_steam=False)
+    by_name = {c.name: c for c in candidates}
+    assert "It Takes Two" in by_name
+    assert by_name["It Takes Two"].category == "Known Game"
+    assert "CustomCoop" in by_name
+    assert "RandomElectronApp" not in by_name
+
+
+def test_resolve_steam_app_names_negative_cache_and_parallel_lookup(tmp_path: Path, monkeypatch):
+    import json
+    from src import scanner
+
+    calls: list[str] = []
+
+    def _fake_lookup(appid: str, timeout: float = 1.5):
+        calls.append(appid)
+        if appid == "111111":
+            return "Resolved Indie"
+        return None
+
+    monkeypatch.setattr(scanner, "_lookup_steam_store_api", _fake_lookup)
+    cache_dir = tmp_path / "cache"
+    steam = tmp_path / "Steam"
+    (steam / "steamapps").mkdir(parents=True)
+
+    names1 = scanner.resolve_steam_app_names(
+        steam,
+        ["111111", "222222"],
+        cache_dir=cache_dir,
+        allow_online_lookup=True,
+    )
+    assert names1 == {"111111": "Resolved Indie"}
+    assert set(calls) == {"111111", "222222"}
+
+    cache_payload = json.loads((cache_dir / "steam_appid_cache.json").read_text(encoding="utf-8"))
+    assert cache_payload["111111"] == "Resolved Indie"
+    assert "222222" in cache_payload["_failed"]
+
+    # Second scan skips both positive-cached and negative-cached AppIDs
+    calls.clear()
+    names2 = scanner.resolve_steam_app_names(
+        steam,
+        ["111111", "222222"],
+        cache_dir=cache_dir,
+        allow_online_lookup=True,
+    )
+    assert names2 == {"111111": "Resolved Indie"}
+    assert calls == []
+
+
+def test_resolve_steam_app_names_skips_caching_transient_network_errors(tmp_path: Path, monkeypatch):
+    import json
+    from src import scanner
+
+    def _fake_lookup(appid: str, timeout: float = 1.5):
+        return scanner._STEAM_TRANSIENT_ERROR
+
+    monkeypatch.setattr(scanner, "_lookup_steam_store_api", _fake_lookup)
+    cache_dir = tmp_path / "cache"
+    steam = tmp_path / "Steam"
+    (steam / "steamapps").mkdir(parents=True)
+
+    names = scanner.resolve_steam_app_names(
+        steam,
+        ["333333"],
+        cache_dir=cache_dir,
+        allow_online_lookup=True,
+    )
+    assert names == {}
+    cache_path = cache_dir / "steam_appid_cache.json"
+    if cache_path.exists():
+        data = json.loads(cache_path.read_text(encoding="utf-8"))
+        assert "333333" not in data.get("_failed", {})

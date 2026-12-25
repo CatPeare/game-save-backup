@@ -11,6 +11,7 @@ Combines:
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import ctypes
 from ctypes import wintypes
 import json
@@ -18,12 +19,14 @@ import os
 from pathlib import Path
 import re
 import struct
+import time
 from typing import Callable, Iterable
+import urllib.error
 import urllib.request
 import uuid
 
 from .backup_engine import paths_overlap
-from .config import DEFAULT_DATA_DIR, atomic_write_json, win_long_path
+from .config import DEFAULT_DATA_DIR, atomic_write_json, win_long_path, win_walk_root
 from .i18n import t
 from .models import GameEntry, ScanCandidate
 
@@ -115,6 +118,9 @@ KNOWN_GAME_CATALOG: list[tuple[str, str, str]] = [
     ("Schedule I", "locallow", r"TVGS\Schedule I\Saves"),
     ("Stray", "local", r"Hk_project\Saved\SaveGames"),
     ("Hellblade: Senua's Sacrifice", "local", r"HellbladeGame\Saved\SaveGames"),
+    ("It Takes Two", "local", "ItTakesTwo"),
+    ("A Way Out", "local", "AWayOut"),
+    ("Split Fiction", "local", "SplitFiction"),
 ]
 
 # Publisher folders in Documents / Saved Games whose direct children are individual games
@@ -436,6 +442,7 @@ _STEAM_KNOWN_APPIDS: dict[str, str] = {
 _SAVE_LIKE_EXTS = {
     ".sav",
     ".save",
+    ".nuts",
     ".sl2",
     ".co2",
     ".dat",
@@ -466,6 +473,8 @@ _SAVE_LIKE_EXTS = {
 }
 
 _SAVE_LIKE_DIR_KEYWORDS = ("save", "saves", "savedgames", "savegames", "profile", "profiles", "slot")
+_LOCAL_ROOT_SAVE_EXTS = {".nuts", ".sav", ".save"}
+_STEAM_NEGATIVE_CACHE_TTL_SECONDS = 7 * 86400
 
 # Well-known online/server-side games whose progress lives on servers (tagged as a hint, never auto-selected)
 _ONLINE_ONLY_GAME_NAMES = {
@@ -752,7 +761,7 @@ def _inspect_directory(path: Path, max_files: int = 15000) -> tuple[int, int, fl
     except OSError:
         return 0, 0, 0.0, False
 
-    for root, dirnames, filenames in os.walk(path):
+    for root, dirnames, filenames in os.walk(win_walk_root(path)):
         dirnames[:] = [
             d
             for d in dirnames
@@ -990,8 +999,17 @@ def _load_steam_appinfo_names(steam_root: Path, wanted_appids: set[str]) -> dict
     return resolved
 
 
-def _lookup_steam_store_api(appid: str, timeout: float = 1.5) -> str | None:
-    """Optional lightweight fallback querying Steam Store API once for an unknown AppID."""
+_STEAM_TRANSIENT_ERROR = object()
+
+
+def _lookup_steam_store_api(appid: str, timeout: float = 1.5) -> str | None | object:
+    """Optional lightweight fallback querying Steam Store API once for an unknown AppID.
+
+    Returns:
+    - game title string on success
+    - `None` for a definite miss (HTTP 200 with `success: false` or empty name)
+    - `_STEAM_TRANSIENT_ERROR` on network/timeout errors (not negative-cached)
+    """
     url = f"https://store.steampowered.com/api/appdetails?appids={appid}&filters=basic"
     req = urllib.request.Request(url, headers={"User-Agent": "SaveGuard/1.0"})
     try:
@@ -1002,9 +1020,11 @@ def _lookup_steam_store_api(appid: str, timeout: float = 1.5) -> str | None:
             name = str(entry["data"].get("name") or "").strip()
             if name:
                 return _clean_steam_title(name)
-    except Exception:
         return None
-    return None
+    except (urllib.error.URLError, TimeoutError, OSError):
+        return _STEAM_TRANSIENT_ERROR
+    except Exception:
+        return _STEAM_TRANSIENT_ERROR
 
 
 def resolve_steam_app_names(
@@ -1033,36 +1053,70 @@ def resolve_steam_app_names(
         if appid in _STEAM_KNOWN_APPIDS:
             names[appid] = _STEAM_KNOWN_APPIDS[appid]
 
-    # 4. Persistent local cache + optional bounded Steam Store API fallback
+    # 4. Persistent local cache (with negative TTL) + parallel bounded Steam Store API fallback
     unresolved = wanted - set(names.keys())
     if unresolved:
         target_cache_dir = Path(cache_dir) if cache_dir is not None else DEFAULT_DATA_DIR
         cache_path = target_cache_dir / "steam_appid_cache.json"
         cached_map: dict[str, str] = {}
+        failed_map: dict[str, float] = {}
         if cache_path.exists():
             try:
                 raw = json.loads(cache_path.read_text(encoding="utf-8"))
                 if isinstance(raw, dict):
-                    cached_map = {str(k): str(v) for k, v in raw.items() if isinstance(v, str) and v.strip()}
+                    raw_failed = raw.get("_failed")
+                    if isinstance(raw_failed, dict):
+                        for fk, fv in raw_failed.items():
+                            if isinstance(fv, (int, float)):
+                                failed_map[str(fk)] = float(fv)
+                    for k, v in raw.items():
+                        if k != "_failed" and isinstance(v, str) and v.strip():
+                            cached_map[str(k)] = v
             except Exception:
                 cached_map = {}
+                failed_map = {}
 
         for appid in list(unresolved):
             if appid in cached_map:
                 names[appid] = cached_map[appid]
 
+        now_ts = time.time()
         unresolved = wanted - set(names.keys())
-        if unresolved and allow_online_lookup:
+        to_query = [
+            appid
+            for appid in sorted(unresolved)
+            if (now_ts - failed_map.get(appid, 0.0)) >= _STEAM_NEGATIVE_CACHE_TTL_SECONDS
+        ][:12]
+        if to_query and allow_online_lookup:
             cache_dirty = False
-            for appid in sorted(unresolved)[:12]:
-                fetched = _lookup_steam_store_api(appid)
-                if fetched:
+            with ThreadPoolExecutor(max_workers=min(6, len(to_query))) as pool:
+                fetched_pairs = list(
+                    zip(to_query, pool.map(_lookup_steam_store_api, to_query))
+                )
+            for appid, fetched in fetched_pairs:
+                if fetched is _STEAM_TRANSIENT_ERROR:
+                    # Do not cache transient network/timeout errors for 7 days
+                    continue
+                if isinstance(fetched, str) and fetched:
                     names[appid] = fetched
                     cached_map[appid] = fetched
+                    failed_map.pop(appid, None)
+                    cache_dirty = True
+                elif fetched is None:
+                    failed_map[appid] = now_ts
                     cache_dirty = True
             if cache_dirty:
                 try:
-                    atomic_write_json(cache_path, cached_map)
+                    # Prune expired negative cache entries before saving
+                    live_failed = {
+                        k: v
+                        for k, v in failed_map.items()
+                        if (now_ts - v) < _STEAM_NEGATIVE_CACHE_TTL_SECONDS
+                    }
+                    payload: dict[str, object] = dict(cached_map)
+                    if live_failed:
+                        payload["_failed"] = live_failed
+                    atomic_write_json(cache_path, payload)
                 except OSError:
                     pass
 
@@ -1250,6 +1304,17 @@ def scan_for_game_saves(
                 ue_saves = child / "Saved" / "SaveGames"
                 if ue_saves.exists() and ue_saves.is_dir():
                     _register(resolve_unreal_game_name(child.name), ue_saves, "Unreal Engine")
+                    continue
+                # Also detect games that place dedicated save files (.nuts/.sav/.save) directly in AppData\Local\<Game>
+                try:
+                    has_root_save = any(
+                        entry.is_file() and entry.suffix.lower() in _LOCAL_ROOT_SAVE_EXTS
+                        for entry in child.iterdir()
+                    )
+                except OSError:
+                    has_root_save = False
+                if has_root_save:
+                    _register(resolve_unreal_game_name(child.name), child, "Unreal Engine")
         except OSError:
             pass
 

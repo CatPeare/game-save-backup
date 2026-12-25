@@ -528,3 +528,189 @@ def test_portable_restore_adapts_modern_and_legacy_paths_for_new_pc(tmp_path: Pa
     bob_terraria = bob_roots["%DOCUMENTS%"] / "My Games" / "Terraria" / "ER0000.sl2"
     assert bob_terraria.exists()
     assert bob_terraria.read_bytes() == b"alice_tarnished_save"
+
+
+def test_restore_rejects_missing_backup_subdir_without_wiping_live(tmp_path: Path):
+    src = tmp_path / "SaveDir"
+    src.mkdir()
+    live_file = src / "save.sav"
+    live_file.write_bytes(b"live_data")
+
+    target = tmp_path / "Backups"
+    cfg = AppConfig(backup_targets=[str(target)])
+    game = GameEntry(name="SafeGame", source_paths=[str(src)])
+    cfg.games.append(game)
+
+    state = StateStore(tmp_path / "data")
+    engine = BackupEngine(cfg, state, retry_delay=0.0)
+    engine.backup_all()
+
+    ver = engine.list_versions(game)[0]
+    # Simulate corrupted/missing backup subfolder
+    import shutil
+    shutil.rmtree(Path(ver.version_path) / "SaveDir")
+
+    res = engine.restore_version(ver, clean_restore=True, create_safety_backup=False)
+    assert res.success is False
+    assert live_file.exists()
+    assert live_file.read_bytes() == b"live_data"
+
+
+def test_update_version_metadata_respects_backup_lock(tmp_path: Path):
+    from src.config import BackupLock, BackupLockError
+    import pytest
+
+    src = tmp_path / "SaveDir"
+    src.mkdir()
+    (src / "save.sav").write_bytes(b"data")
+
+    target = tmp_path / "Backups"
+    cfg = AppConfig(backup_targets=[str(target)])
+    game = GameEntry(name="LockGame", source_paths=[str(src)])
+    cfg.games.append(game)
+
+    data_dir = tmp_path / "data"
+    state = StateStore(data_dir)
+    engine = BackupEngine(cfg, state, retry_delay=0.0)
+    engine.backup_all()
+    ver = engine.list_versions(game)[0]
+
+    with BackupLock(data_dir):
+        with pytest.raises(BackupLockError):
+            engine.update_version_metadata(ver.version_path, pinned=True)
+
+
+def test_backup_all_skips_per_game_state_writes_when_unchanged(tmp_path: Path, monkeypatch):
+    src1 = tmp_path / "G1"
+    src2 = tmp_path / "G2"
+    src1.mkdir()
+    src2.mkdir()
+    (src1 / "a.sav").write_bytes(b"111")
+    (src2 / "b.sav").write_bytes(b"222")
+
+    target = tmp_path / "Backups"
+    cfg = AppConfig(backup_targets=[str(target)])
+    cfg.games = [
+        GameEntry(name="G1", source_paths=[str(src1)]),
+        GameEntry(name="G2", source_paths=[str(src2)]),
+    ]
+    state = StateStore(tmp_path / "data")
+    engine = BackupEngine(cfg, state, retry_delay=0.0)
+    engine.backup_all()
+
+    save_calls = 0
+    orig_save = state.save
+
+    def _counting_save():
+        nonlocal save_calls
+        save_calls += 1
+        orig_save()
+
+    monkeypatch.setattr(state, "save", _counting_save)
+    # Force fallback past stat precheck without changing content -> still unchanged, only 1 save at end of backup_all
+    engine.backup_all()
+    assert save_calls == 1
+
+
+def test_paths_overlap_expands_env_vars(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("SG_TEST_ROOT", str(tmp_path))
+    assert paths_overlap(r"%SG_TEST_ROOT%\Games\Save", str(tmp_path / "Games")) is True
+    assert paths_overlap(r"%SG_TEST_ROOT%\Games", str(tmp_path / "Other")) is False
+
+
+def test_rename_game_backups_respects_backup_lock(tmp_path: Path):
+    from src.config import BackupLock
+
+    src = tmp_path / "SaveDir"
+    src.mkdir()
+    (src / "save.sav").write_bytes(b"data")
+    target = tmp_path / "Backups"
+    cfg = AppConfig(backup_targets=[str(target)])
+    game = GameEntry(name="OldName", source_paths=[str(src)])
+    cfg.games.append(game)
+
+    data_dir = tmp_path / "data"
+    state = StateStore(data_dir)
+    engine = BackupEngine(cfg, state, retry_delay=0.0)
+    engine.backup_all()
+
+    with BackupLock(data_dir):
+        ok, msg = engine.rename_game_backups(game.id, "OldName", "NewName")
+        assert ok is False
+        assert msg
+
+
+def test_deep_nested_long_path_backup_and_restore(tmp_path: Path):
+    import os
+    from src.config import win_long_path
+    if os.name != "nt":
+        return
+    src = tmp_path / "S"
+    deep = src / ("d" * 70) / ("e" * 70) / ("f" * 70) / ("g" * 70)
+    os.makedirs(win_long_path(deep), exist_ok=True)
+    deep_file = deep / "deep.sav"
+    with open(win_long_path(deep_file), "wb") as fh:
+        fh.write(b"deep_payload")
+
+    target = tmp_path / "B"
+    cfg = AppConfig(backup_targets=[str(target)])
+    game = GameEntry(name="DeepGame", source_paths=[str(src)])
+    cfg.games.append(game)
+
+    state = StateStore(tmp_path / "data")
+    engine = BackupEngine(cfg, state, retry_delay=0.0)
+    res_bk = engine.backup_all()
+    assert res_bk[0].any_backed_up is True
+    assert res_bk[0].file_count == 1
+
+    os.unlink(win_long_path(deep_file))
+    ver = engine.list_versions(game)[0]
+    res_rt = engine.restore_version(ver, clean_restore=True, create_safety_backup=False)
+    assert res_rt.success is True
+    assert res_rt.restored_files == 1
+    with open(win_long_path(deep_file), "rb") as fh:
+        assert fh.read() == b"deep_payload"
+
+
+def test_rename_game_backups_prevents_split_brain_on_conflict_and_rolls_back(tmp_path: Path, monkeypatch):
+    from src import backup_engine as be
+
+    src = tmp_path / "SaveDir"
+    src.mkdir()
+    (src / "save.sav").write_bytes(b"data")
+
+    target_c = tmp_path / "C_Bak"
+    target_d = tmp_path / "D_Bak"
+    cfg = AppConfig(backup_targets=[str(target_c), str(target_d)])
+    game = GameEntry(name="OldGame", source_paths=[str(src)])
+    cfg.games.append(game)
+
+    state = StateStore(tmp_path / "data")
+    engine = BackupEngine(cfg, state, retry_delay=0.0)
+    engine.backup_all()
+
+    # 1. Conflict on D: aborts BEFORE moving C:
+    (target_d / "NewGame").mkdir()
+    ok, msg = engine.rename_game_backups(game.id, "OldGame", "NewGame")
+    assert ok is False
+    assert (target_c / "OldGame").exists()
+    assert not (target_c / "NewGame").exists()
+
+    # Remove conflict and test mid-move OSError rollback on second drive
+    (target_d / "NewGame").rmdir()
+    real_rename = be._rename_dir_with_retry
+    calls = {"n": 0}
+
+    def _fail_second(s: Path, d: Path, **kw):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise OSError("simulated lock on D:")
+        return real_rename(s, d, **kw)
+
+    monkeypatch.setattr(be, "_rename_dir_with_retry", _fail_second)
+    ok2, msg2 = engine.rename_game_backups(game.id, "OldGame", "NewGame")
+    assert ok2 is False
+    # C: must have been rolled back to OldGame
+    assert (target_c / "OldGame").exists()
+    assert not (target_c / "NewGame").exists()
+    assert (target_d / "OldGame").exists()

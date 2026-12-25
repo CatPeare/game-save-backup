@@ -139,9 +139,10 @@ def test_win_long_path_prefix():
 
 
 def test_toast_script_escapes_dollar_backtick_and_herestring():
-    script = build_toast_ps_script("SaveGuard $100 `test` & <ok>", "Line1\n'@\nLine2")
+    script = build_toast_ps_script("SaveGuard $100 `test` & <ok>\x00\x07", "Line1\x1b\n'@\nLine2")
     assert "$xml = @'" in script
     assert "SaveGuard $100 `test` &amp; &lt;ok&gt;" in script
+    assert "\x00" not in script and "\x07" not in script and "\x1b" not in script
     assert "\n'@\nLine2" not in script
 
 
@@ -207,3 +208,79 @@ def test_portable_profile_export_and_cross_pc_import(tmp_path: Path):
     assert cfg2.games[1].source_paths == [str(pc2_roots["%LOCALLOW%"] / "Team Cherry" / "Hollow Knight")]
     assert cfg2.games[2].source_paths == [str(pc2_steam / "userdata" / "22222" / "105600" / "remote")]
     assert cfg2.ignored_scan_paths == [str(pc2_roots["%SAVEDGAMES%"] / "Respawn" / "Apex")]
+
+
+def test_corrupt_config_and_state_are_preserved(tmp_path: Path):
+    cfg_path = tmp_path / "config.json"
+    cfg_path.write_text("{broken json", encoding="utf-8")
+    mgr = ConfigManager(tmp_path)
+    loaded_cfg = mgr.load()
+    assert loaded_cfg.games == []
+    assert mgr.last_corrupt_backup is not None
+    assert mgr.last_corrupt_backup.exists()
+    assert mgr.last_corrupt_backup.read_text(encoding="utf-8") == "{broken json"
+
+    state_path = tmp_path / "state.json"
+    state_path.write_text("[not an object]", encoding="utf-8")
+    store = StateStore(tmp_path)
+    assert store.last_corrupt_backup is not None
+    assert store.last_corrupt_backup.exists()
+    assert store.last_corrupt_backup.read_text(encoding="utf-8") == "[not an object]"
+
+
+def test_sync_target_state_after_delete_clears_stat_sig_even_with_replacement(tmp_path: Path):
+    store = StateStore(tmp_path)
+    store.set_target_state(
+        "g1",
+        "Game",
+        r"C:\Backups",
+        content_hash="hash_new",
+        version_name="v2",
+        version_path=r"C:\Backups\Game\v2",
+        backed_up_at="2026-12-25T10:00:00",
+        file_count=1,
+        total_bytes=10,
+        stat_signature="sig_v2",
+    )
+    assert store.get_cached_digest("g1", "sig_v2") == "hash_new"
+
+    store.sync_target_state_after_delete(
+        "g1",
+        r"C:\Backups",
+        r"C:\Backups\Game\v2",
+        replacement={
+            "target_root": r"C:\Backups",
+            "last_hash": "hash_old",
+            "last_version_name": "v1",
+            "last_version_path": r"C:\Backups\Game\v1",
+            "last_backup_at": "2026-12-24T10:00:00",
+            "file_count": 1,
+            "total_bytes": 10,
+        },
+    )
+    assert store.get_cached_digest("g1", "sig_v2") is None
+    assert store.get_target_state("g1", r"C:\Backups")["last_version_name"] == "v1"
+
+
+def test_win_walk_root_and_atomic_write_retry(tmp_path: Path, monkeypatch):
+    import os
+    from src import config as cfg_mod
+
+    short_dir = str(tmp_path / "short")
+    if os.name == "nt":
+        assert cfg_mod.win_walk_root(short_dir).startswith("\\\\?\\")
+
+    target_json = tmp_path / "retry_test.json"
+    real_replace = os.replace
+    attempts = {"n": 0}
+
+    def _flaky_replace(src, dst):
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            raise PermissionError("simulated AV lock")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(cfg_mod.os, "replace", _flaky_replace)
+    cfg_mod.atomic_write_json(target_json, {"ok": True})
+    assert attempts["n"] == 2
+    assert target_json.exists()
