@@ -20,9 +20,11 @@ from src.scheduler import (
     compute_stale_backup_hours,
     describe_task_result,
     evaluate_task_health,
+    get_launcher_vbs_path,
     get_task_status,
     install_task,
     parse_iso_delay_minutes,
+    resolve_wscript_executable,
     uninstall_task,
     update_launcher_language,
     write_launcher_files,
@@ -94,6 +96,25 @@ def test_build_task_xml_launcher_mode(tmp_path: Path):
     assert root.findtext(".//t:Actions/t:Exec/t:Command", namespaces=ns) == str(ps_exe)
     args = root.findtext(".//t:Actions/t:Exec/t:Arguments", namespaces=ns) or ""
     assert "-File" in args and str(launcher_ps1) in args
+    assert root.findtext(".//t:Actions/t:Exec/t:WorkingDirectory", namespaces=ns) == str(tmp_path)
+
+
+def test_build_task_xml_silent_vbs_launcher_mode(tmp_path: Path):
+    launcher_vbs = tmp_path / "saveguard_launcher.vbs"
+    ws_exe = tmp_path / "wscript.exe"
+    xml_str = build_task_xml(
+        delay_minutes=5,
+        repeat_interval_hours=2,
+        launcher_vbs=launcher_vbs,
+        wscript_exe=ws_exe,
+        user_id=r"TESTPC\Talha",
+    )
+    root = ET.fromstring(xml_str.replace('encoding="UTF-16"', 'encoding="UTF-8"'))
+    ns = {"t": "http://schemas.microsoft.com/windows/2004/02/mit/task"}
+
+    assert root.findtext(".//t:Actions/t:Exec/t:Command", namespaces=ns) == str(ws_exe)
+    args = root.findtext(".//t:Actions/t:Exec/t:Arguments", namespaces=ns) or ""
+    assert "//B //Nologo" in args and str(launcher_vbs) in args
     assert root.findtext(".//t:Actions/t:Exec/t:WorkingDirectory", namespaces=ns) == str(tmp_path)
 
 
@@ -269,6 +290,37 @@ def test_launcher_reports_missing_target_with_exit_2(tmp_path: Path):
     assert "bulunamadı" in content
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows-only WScript silent launcher test")
+def test_vbs_launcher_executes_silently_with_unicode_path_and_propagates_exit_2(tmp_path: Path):
+    ws_exe = resolve_wscript_executable()
+    if ws_exe is None:
+        pytest.skip("wscript.exe not available")
+    l_dir = tmp_path / "Çağrı_Şeyma_Özel"
+    missing = tmp_path / "moved_away"
+    write_launcher_files(
+        working_dir=missing,
+        python_exe=missing / "pythonw.exe",
+        script_path=missing / "app" / "run_backup.py",
+        language="tr",
+        launcher_dir=l_dir,
+    )
+    vbs_path = get_launcher_vbs_path(l_dir)
+    assert vbs_path.exists()
+
+    env = os.environ.copy()
+    env["SAVEGUARD_NO_TOAST"] = "1"
+    proc = subprocess.run(
+        [str(ws_exe), "//B", "//Nologo", str(vbs_path)],
+        capture_output=True,
+        env=env,
+        timeout=15,
+    )
+    assert proc.returncode == 2
+    err_log = l_dir / LAUNCHER_ERROR_LOG_NAME
+    assert err_log.exists()
+    assert "bulunamadı" in err_log.read_text(encoding="utf-8")
+
+
 def test_run_backup_global_crash_returns_3_and_toasts(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     app_dir = str(Path(__file__).resolve().parent.parent)
     if app_dir not in sys.path:
@@ -314,7 +366,11 @@ def test_windows_task_scheduler_live_roundtrip(tmp_path: Path):
         assert st.repeat_interval_hours == 2
         assert st.next_run_time is not None
         assert "Çağrı_Şeyma_Özel" in st.arguments
-        assert "saveguard_launcher.ps1" in st.arguments
+        if resolve_wscript_executable() is not None:
+            assert "saveguard_launcher.vbs" in st.arguments
+            assert "wscript.exe" in st.command.lower()
+        else:
+            assert "saveguard_launcher.ps1" in st.arguments
 
         health = evaluate_task_health(st)
         assert health.uses_launcher is True

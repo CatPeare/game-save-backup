@@ -25,6 +25,7 @@ from .i18n import get_language, t
 
 DEFAULT_TASK_NAME = "SaveGuard_AutoBackup"
 LAUNCHER_SCRIPT_NAME = "saveguard_launcher.ps1"
+LAUNCHER_VBS_NAME = "saveguard_launcher.vbs"
 LAUNCHER_CONFIG_NAME = "launcher_target.json"
 LAUNCHER_ERROR_LOG_NAME = "launcher_errors.log"
 _TASK_NS = {"t": "http://schemas.microsoft.com/windows/2004/02/mit/task"}
@@ -40,6 +41,7 @@ _RESULT_INVALID_EXE = 0x800700C1
 _RESULT_REJECTED = 0x800710E0
 
 _LAUNCHER_FILE_ARG_RE = re.compile(r'(?:^|\s)-File\s+(?:"([^"]+)"|(\S+))', re.IGNORECASE)
+_LAUNCHER_VBS_ARG_RE = re.compile(r'(?:"([^"]+saveguard_launcher\.vbs)"|(\S+saveguard_launcher\.vbs))', re.IGNORECASE)
 _DIRECT_SCRIPT_ARG_RE = re.compile(r'^\s*(?:"([^"]+\.py)"|(\S+\.py))(?:\s|$)', re.IGNORECASE)
 
 
@@ -92,6 +94,22 @@ def get_launcher_paths(launcher_dir: Path | None = None) -> tuple[Path, Path]:
     return base / LAUNCHER_SCRIPT_NAME, base / LAUNCHER_CONFIG_NAME
 
 
+def get_launcher_vbs_path(launcher_dir: Path | None = None) -> Path:
+    """Return path to the silent GUI-subsystem VBScript shim that prevents console flashes."""
+    return get_launcher_dir(launcher_dir) / LAUNCHER_VBS_NAME
+
+
+def resolve_wscript_executable() -> Path | None:
+    """Locate Windows Script Host GUI executable (`wscript.exe`), or None if unavailable."""
+    if os.name != "nt":
+        return None
+    system_root = os.environ.get("SystemRoot", r"C:\Windows")
+    candidate = Path(system_root) / "System32" / "wscript.exe"
+    if candidate.exists():
+        return candidate
+    return None
+
+
 def resolve_powershell_executable() -> Path:
     """Locate Windows PowerShell 5.1 executable."""
     system_root = os.environ.get("SystemRoot", r"C:\Windows")
@@ -99,6 +117,23 @@ def resolve_powershell_executable() -> Path:
     if candidate.exists():
         return candidate
     return Path("powershell.exe")
+
+
+def build_launcher_vbs_script() -> str:
+    """Build a tiny GUI-subsystem VBScript shim that runs `saveguard_launcher.ps1` with zero console flash."""
+    return (
+        "Option Explicit\r\n"
+        "Dim fso, sh, scriptDir, ps1Path, psExe, cmd, rc\r\n"
+        'Set fso = CreateObject("Scripting.FileSystemObject")\r\n'
+        'Set sh = CreateObject("WScript.Shell")\r\n'
+        "scriptDir = fso.GetParentFolderName(WScript.ScriptFullName)\r\n"
+        'ps1Path = fso.BuildPath(scriptDir, "saveguard_launcher.ps1")\r\n'
+        'psExe = sh.ExpandEnvironmentStrings("%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe")\r\n'
+        'If Not fso.FileExists(psExe) Then psExe = "powershell.exe"\r\n'
+        'cmd = """" & psExe & """ -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File """ & ps1Path & """"\r\n'
+        "rc = sh.Run(cmd, 0, True)\r\n"
+        "WScript.Quit rc\r\n"
+    )
 
 
 def build_launcher_ps_script() -> str:
@@ -305,6 +340,12 @@ def write_launcher_files(
     tmp_ps1 = launcher_ps1.with_suffix(".ps1.tmp")
     tmp_ps1.write_text(build_launcher_ps_script(), encoding="utf-8-sig")
     os.replace(tmp_ps1, launcher_ps1)
+
+    launcher_vbs = get_launcher_vbs_path(launcher_dir)
+    tmp_vbs = launcher_vbs.with_suffix(".vbs.tmp")
+    tmp_vbs.write_text(build_launcher_vbs_script(), encoding="utf-16")
+    os.replace(tmp_vbs, launcher_vbs)
+
     atomic_write_json(launcher_cfg, payload)
     return launcher_ps1, launcher_cfg
 
@@ -339,6 +380,18 @@ def update_launcher_language(
         return True
     except Exception:
         return False
+
+
+def _extract_launcher_vbs_path(arguments: str) -> str | None:
+    if not arguments:
+        return None
+    m = _LAUNCHER_VBS_ARG_RE.search(arguments)
+    if not m:
+        return None
+    cand = (m.group(1) or m.group(2) or "").strip()
+    if cand.lower().endswith(LAUNCHER_VBS_NAME.lower()):
+        return cand
+    return None
 
 
 def _extract_launcher_script_path(arguments: str) -> str | None:
@@ -451,12 +504,26 @@ def evaluate_task_health(
         issues.append("disabled")
         details.append(t("sched_issue_disabled"))
 
+    launcher_vbs_str = _extract_launcher_vbs_path(st.arguments)
     launcher_script_str = _extract_launcher_script_path(st.arguments)
-    if launcher_script_str:
+    if launcher_vbs_str or launcher_script_str:
         uses_launcher = True
-        launcher_ps1 = Path(launcher_script_str)
-        cfg_path = launcher_ps1.parent / LAUNCHER_CONFIG_NAME
-        if not launcher_ps1.exists():
+        if launcher_vbs_str:
+            launcher_vbs = Path(launcher_vbs_str)
+            launcher_ps1 = launcher_vbs.parent / LAUNCHER_SCRIPT_NAME
+            cfg_path = launcher_vbs.parent / LAUNCHER_CONFIG_NAME
+            missing_wrapper = (not launcher_vbs.exists())
+        else:
+            launcher_vbs = None
+            launcher_ps1 = Path(launcher_script_str)
+            cfg_path = launcher_ps1.parent / LAUNCHER_CONFIG_NAME
+            missing_wrapper = False
+
+        if missing_wrapper and launcher_vbs is not None:
+            issues.append("missing_command")
+            details.append(t("sched_issue_missing_cmd", path=str(launcher_vbs)))
+            hard_error = True
+        elif not launcher_ps1.exists():
             issues.append("missing_command")
             details.append(t("sched_issue_missing_cmd", path=str(launcher_ps1)))
             hard_error = True
@@ -628,18 +695,27 @@ def build_task_xml(
     user_id: str | None = None,
     frozen_exe: Path | None = None,
     launcher_script: Path | None = None,
+    launcher_vbs: Path | None = None,
     powershell_exe: Path | None = None,
+    wscript_exe: Path | None = None,
 ) -> str:
     """Build a Windows Task Scheduler v1.2 XML definition (logon + delay, plus optional hourly TimeTrigger).
 
     Supports:
-    - Protected fixed-location launcher mode (`launcher_script=...`), which survives folder moves.
+    - Silent GUI-subsystem launcher mode (`launcher_vbs=...`, zero console flash, survives folder moves).
+    - Direct PowerShell launcher fallback (`launcher_script=...`).
     - Direct Python mode (`pythonw.exe "app\\run_backup.py" --silent --notify`).
     - Standalone PyInstaller executable mode (`SaveGuard.exe --backup --silent --notify`).
     """
     delay = max(1, int(delay_minutes))
     repeat_hours = max(0, int(repeat_interval_hours))
-    if launcher_script is not None:
+    if launcher_vbs is not None:
+        ws_path = Path(wscript_exe) if wscript_exe else (resolve_wscript_executable() or Path("wscript.exe"))
+        l_vbs = Path(launcher_vbs)
+        exec_cmd = str(ws_path)
+        args = f'//B //Nologo "{l_vbs}"'
+        root = Path(working_dir) if working_dir else l_vbs.parent
+    elif launcher_script is not None:
         ps_path = Path(powershell_exe) if powershell_exe else resolve_powershell_executable()
         l_script = Path(launcher_script)
         exec_cmd = str(ps_path)
@@ -758,6 +834,8 @@ def install_task(
 
     repeat_hours = max(0, int(repeat_interval_hours))
     launcher_script: Path | None = None
+    launcher_vbs: Path | None = None
+    ws_exe: Path | None = None
     try:
         if use_launcher:
             launcher_script, _ = write_launcher_files(
@@ -765,6 +843,9 @@ def install_task(
                 language=language,
                 launcher_dir=launcher_dir,
             )
+            ws_exe = resolve_wscript_executable()
+            if ws_exe is not None:
+                launcher_vbs = get_launcher_vbs_path(launcher_dir)
     except Exception as exc:
         return False, t("sched_generic_error", err=exc)
 
@@ -772,7 +853,9 @@ def install_task(
         delay_minutes=delay_minutes,
         repeat_interval_hours=repeat_hours,
         working_dir=(launcher_script.parent if launcher_script else project_root),
-        launcher_script=launcher_script,
+        launcher_script=(None if launcher_vbs is not None else launcher_script),
+        launcher_vbs=launcher_vbs,
+        wscript_exe=ws_exe,
     )
     tmp_file = None
     try:
@@ -833,7 +916,8 @@ def uninstall_task(
         if proc.returncode == 0:
             if should_remove:
                 launcher_ps1, launcher_cfg = get_launcher_paths(launcher_dir)
-                for fp in (launcher_ps1, launcher_cfg):
+                launcher_vbs = get_launcher_vbs_path(launcher_dir)
+                for fp in (launcher_ps1, launcher_vbs, launcher_cfg):
                     try:
                         if fp.exists():
                             fp.unlink()
